@@ -1,4 +1,14 @@
-# WinMac
+# Masquerade
+
+Masquerade is a source fork of [WinMac](https://github.com/sahib453/WinMac) for Apple Silicon. It adds an optional dedicated MetalFX frame-presentation worker and an independent frame-pacing setting. These changes do not change the game's graphics settings, and no input-latency improvement is claimed without a matched test.
+
+**[Masquerade: what changed, how it looks, how to test and roll back](docs/masquerade.md)** · [GPL-3.0-or-later](LICENSE) · [Upstream attribution](NOTICE)
+
+The rest of this README documents the original WinMac project and its setup.
+
+---
+
+## WinMac
 
 ![WinMac: a program window above the layers WinMac, Wine with D3DMetal, Metal and Apple Silicon](docs/images/banner.svg)
 

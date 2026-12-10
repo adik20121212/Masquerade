@@ -937,6 +937,27 @@ static NTSTATUS make_layer(void *p)
 // The present pass: a full-screen triangle that samples the plane at the
 // nearest texel centre for each drawable pixel (composite.rs's rule), plus
 // an optional live FPS HUD pill (disable with WINMAC_METAL_FPS_OVERLAY=0).
+// Opt-in; the WinMac default and launchers are unchanged.
+static int async_fg_requested(void) {
+    const char *v = getenv("WINMAC_ASYNC_PRESENT");
+    return v && !strcmp(v, "1");
+}
+// Scheduling hints, not measured scanout or end-to-end latency. The opt-in
+// mode favors even displayed spacing when the base frame interval is stable.
+static double fg_pace_seconds(double ema_dt, int balanced)
+{
+    double d = ema_dt * (balanced ? 0.5 : 0.35);
+    double cap = balanced ? 0.030 : 0.014;
+    if (d < 0.004) d = 0.004;
+    if (d > cap) d = cap;
+    return d;
+}
+static int fg_balanced_pacing(void)
+{
+    const char *v = getenv("WINMAC_FG_PACING");
+    return v && !strcmp(v, "balanced");
+}
+static id<MTLRenderPipelineState> ap_copy_pipe;
 static id<MTLRenderPipelineState> present_pipeline, present_linear_pipeline, overlay_pipeline, fps_hud_pipeline, panel_pipeline;
 // The counter's rows: 0 the frame rate and time,
 // 1 the Mac's CPU and the program's memory, 2 and 3 the shader queue while pipelines are being made, with a bar under
@@ -963,6 +984,9 @@ static NSString *const PRESENT_SOURCE = @
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
     "    uint2 at = min(uint2(v.uv * float2(size)), size - 1);\n"
     "    return float4(plane.read(at).rgb, 1);\n"
+    "}\n"
+    "fragment float4 ap_copy(V v [[stage_in]], texture2d<float, access::read> image [[texture(0)]]) {\n"
+    "    return image.read(uint2(v.position.xy));\n"
     "}\n"
     "fragment float4 present_linear_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
@@ -1386,6 +1410,10 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     d.fragmentFunction = [library newFunctionWithName:@"present_fragment"];
     d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
     present_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    if (async_fg_requested()) {
+        d.fragmentFunction = [library newFunctionWithName:@"ap_copy"];
+        ap_copy_pipe = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    }
     d.fragmentFunction = [library newFunctionWithName:@"present_linear_fragment"];
     present_linear_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
     // The overlay plane over it: lerp by the overlay's alpha (composite.rs).
@@ -2135,6 +2163,108 @@ static void frame_levels(id<MTLCommandBuffer> commands, id<MTLTexture> plane)
     }];
 }
 
+// Dispatch is serial and has exactly ONE in-flight pair (including GPU use).
+// The PE serializes present calls. The submit thread can immediately encode the
+// next game frame, but not accumulate old pictures behind the compositor.
+static dispatch_queue_t ap_worker;
+static dispatch_group_t ap_inflight;
+static id<MTLCommandQueue> ap_display;
+static id<MTLTexture> ap_gen, ap_real;
+static _Atomic u64 ap_drawable_ns, ap_misses, ap_shown_at;
+static u64 ap_backpressure, ap_jobs;
+
+static void ap_drain(void)
+{
+    if (!ap_inflight) return;
+    if (dispatch_group_wait(ap_inflight, DISPATCH_TIME_NOW)) {
+        u64 begin = now_ns();
+        dispatch_group_wait(ap_inflight, DISPATCH_TIME_FOREVER);
+        ap_backpressure += now_ns() - begin;
+    }
+    // Keep the FPS HUD single-writer; count only submitted generated displays.
+    u64 stamp = atomic_exchange(&ap_shown_at, 0);
+    if (stamp) fg_shown_ts[fg_shown_head++ & 63] = stamp;
+}
+
+// No resident/guest handles cross lanes: these two private, tracked textures
+// hold the already composited output (including panels, both HUDs and filters).
+static int ap_prepare(CAMetalLayer *l)
+{
+    if (!ap_copy_pipe || !l.allowsNextDrawableTimeout || l.pixelFormat != MTLPixelFormatBGRA8Unorm) return 0;
+    CGSize sz = l.drawableSize;
+    if (sz.width < 1 || sz.height < 1) return 0;
+    if (!ap_display) ap_display = [device newCommandQueue];
+    if (!ap_display) return 0;
+    if (!ap_worker) {
+        ap_worker = dispatch_queue_create("winmac.metal.fg.display", DISPATCH_QUEUE_SERIAL);
+        ap_inflight = dispatch_group_create();
+    }
+    if (ap_gen && ap_real && ap_gen.width == (NSUInteger)sz.width && ap_gen.height == (NSUInteger)sz.height) return 1;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:l.pixelFormat
+                    width:(NSUInteger)sz.width height:(NSUInteger)sz.height mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.hazardTrackingMode = MTLHazardTrackingModeTracked;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    ap_gen = [device newTextureWithDescriptor:td];
+    ap_real = [device newTextureWithDescriptor:td];
+    return ap_gen && ap_real;
+}
+
+static id<MTLCommandBuffer> ap_output(CAMetalLayer *l, id<MTLTexture> image,
+                                     id<MTLCommandBuffer> produced, double hold)
+{
+    // Host-side ordering is deliberate: a producer error cannot strand a
+    // GPU queue on an unsignalled event. Only this worker can wait here.
+    if (!produced) return nil;
+    u64 begin = now_ns();
+    id<CAMetalDrawable> d = [l nextDrawable];
+    atomic_fetch_add(&ap_drawable_ns, now_ns() - begin);
+    [produced waitUntilCompleted];
+    if (produced.status != MTLCommandBufferStatusCompleted || !d ||
+        image.width != d.texture.width || image.height != d.texture.height ||
+        image.pixelFormat != d.texture.pixelFormat) return nil;
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = d.texture;
+    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandBuffer> cb = [ap_display commandBuffer];
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass];
+    if (!e) return nil;
+    [e setRenderPipelineState:ap_copy_pipe];
+    [e setFragmentTexture:image atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+    if (hold > 0) [cb presentDrawable:d afterMinimumDuration:hold]; else [cb presentDrawable:d];
+    [cb commit];
+    return cb;
+}
+
+static void ap_enqueue(CAMetalLayer *l, id<MTLCommandBuffer> gen, id<MTLCommandBuffer> real, double hold)
+{
+    id<MTLTexture> gi = ap_gen, ri = ap_real;
+    if (!(ap_jobs++ % 120)) {
+        fprintf(stderr, "winmac_metal: async_fg job=%llu last_window worker_drawable_ms=%.2f submit_backpressure_ms=%.2f missed=%llu (totals, not input latency)\n",
+                (unsigned long long)ap_jobs, (double)atomic_exchange(&ap_drawable_ns, 0) / 1e6,
+                (double)ap_backpressure / 1e6, (unsigned long long)atomic_exchange(&ap_misses, 0));
+        ap_backpressure = 0;
+    }
+    dispatch_group_async(ap_inflight, ap_worker, ^{ @autoreleasepool {
+        id<MTLCommandBuffer> g = gen ? ap_output(l, gi, gen, 0) : nil;
+        if (g) atomic_store(&ap_shown_at, now_ns());
+        // If interpolation failed or its surface was lost, don't hold the real frame.
+        id<MTLCommandBuffer> r = ap_output(l, ri, real, g ? hold : 0);
+        // Same serial display queue. Wait for the last actual consumer before reuse,
+        // even if the real drawable was unavailable. No worker takes submit_lock.
+        [g waitUntilCompleted];
+        [r waitUntilCompleted];
+        if (gen && (!g || g.status != MTLCommandBufferStatusCompleted)) atomic_fetch_add(&ap_misses, 1);
+        if (!r || r.status != MTLCommandBufferStatusCompleted) atomic_fetch_add(&ap_misses, 1);
+    }});
+}
+
+// WinMac keeps the bridge for the process lifetime; also drain on orderly unload.
+__attribute__((destructor)) static void ap_finish(void) { ap_drain(); }
+
 // `pipes_left` and `pipes_done`: the PE side's pipeline queue, for the counter's shader rows.
 struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns, pipes_left, pipes_done; };
 static NTSTATUS present(void *p)
@@ -2148,21 +2278,25 @@ static NTSTATUS present(void *p)
     @autoreleasepool {
         if (!layer) return 0;
         u64 start = now_ns();
+        // Also orders an async pair before a resize, menu or sync fallback.
+        ap_drain();
         if (a->refit) fit_layer();
         u64 asked = now_ns();
         mfx_fg_init();
         int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
                        && atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
-        id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
-        id<CAMetalDrawable> drawable = [layer nextDrawable];
+        int async = want_fg && async_fg_requested() && make_present_pipeline() && ap_prepare(layer);
+        id<CAMetalDrawable> drawable_interp = want_fg && !async ? [layer nextDrawable] : nil;
+        id<CAMetalDrawable> drawable = async ? nil : [layer nextDrawable];
+        id<MTLCommandBuffer> ap_interpolated = nil;
         a->waited_ns = now_ns() - asked;
-        if (!drawable) {
+        if (!async && !drawable) {
             drawable_interp = nil;
             a->cpu_ns = now_ns() - start;
             return 0;
         }
-        id<MTLTexture> target = drawable.texture;
+        id<MTLTexture> target = async ? ap_real : drawable.texture;
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = target;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -2211,7 +2345,7 @@ static NTSTATUS present(void *p)
                             && fg_prev_w == (u64)out_w && fg_prev_h == (u64)out_h
                             && fg_prev_fmt == (u64)src.pixelFormat
                             && (fg_prev_usage & (u64)col_u) == (u64)col_u;
-                        if (!prev_matches || !drawable_interp) {
+                        if (!prev_matches || (!async && !drawable_interp)) {
                             id<MTLTexture> seed = mfx_ensure_private_tex(
                                 &fg_prev_color, &fg_prev_w, &fg_prev_h, &fg_prev_fmt, &fg_prev_usage,
                                 out_w, out_h, src.pixelFormat, col_u, nil);
@@ -2255,9 +2389,7 @@ static NTSTATUS present(void *p)
                                 float dt = (clean && fg_snap_dt > 0.0f && isfinite(fg_snap_dt)) ? fg_snap_dt : (float)elapsed_s;
                                 if (dt < 0.004f) dt = 0.004f;
                                 if (dt > 0.25f) dt = 0.25f;
-                                double half_dt = fg_ema_dt * 0.35;
-                                if (half_dt < 0.004) half_dt = 0.004;
-                                if (half_dt > 0.014) half_dt = 0.014;
+                                double half_dt = fg_pace_seconds(fg_ema_dt, fg_balanced_pacing());
 
                                 // MTLFXFrameInterpolator expects motionVectorScale in inputWidth x inputHeight
                                 // pixel units and internally scales to outputWidth x outputHeight.
@@ -2314,10 +2446,10 @@ static NTSTATUS present(void *p)
                                             (unsigned long)out_w, (unsigned long)out_h, (unsigned long)src.pixelFormat,
                                             (unsigned long)in_w, (unsigned long)in_h, mv_sx, mv_sy,
                                             near_p, far_p, fov_d, dt,
-                                            (unsigned long)drawable_interp.texture.width, (unsigned long)drawable_interp.texture.height);
+                                            (unsigned long)target.width, (unsigned long)target.height);
                                 }
 
-                                id<MTLTexture> itarget = drawable_interp.texture;
+                                id<MTLTexture> itarget = async ? ap_gen : drawable_interp.texture;
                                 MTLRenderPassDescriptor *ipass = [MTLRenderPassDescriptor renderPassDescriptor];
                                 ipass.colorAttachments[0].texture = itarget;
                                 ipass.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -2358,9 +2490,10 @@ static NTSTATUS present(void *p)
                                         atomic_fetch_add(gpu_word, cb_ns);
                                     }
                                 }];
-                                [cb_interp presentDrawable:drawable_interp];
+                                if (async) ap_interpolated = cb_interp;
+                                else [cb_interp presentDrawable:drawable_interp];
                                 [cb_interp commit];
-                                fg_note_shown();
+                                if (!async) fg_note_shown();
 
                                 // Swap fg_prev_color <-> fg_curr_color for O(1) history handoff
                                 // and present the already-copied `cur_c` as the paced real frame.
@@ -2462,9 +2595,12 @@ static NTSTATUS present(void *p)
             }
         }];
         // With a frame made in between, the real one follows it by half a frame's time.
-        if (fg_paced_real) [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
-        else [commands presentDrawable:drawable];
+        if (!async) {
+            if (fg_paced_real) [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
+            else [commands presentDrawable:drawable];
+        }
         [commands commit];
+        if (async) ap_enqueue(layer, ap_interpolated, commands, fg_pace_dt);
         if (lv_frame) cap_present(lv_next - 1);
         pthread_mutex_unlock(&submit_lock);
         a->width = target.width;

@@ -209,3 +209,11 @@ A value the option does not take is reported in the log and ignored. Keys from o
 | A pad is not seen | [macos.md](macos.md), game controllers |
 
 More switches, and the problems they solve: [macos.md](macos.md).
+
+### Frame-generation display scheduling (test switches)
+
+- `WINMAC_ASYNC_PRESENT=1` moves drawable acquisition for eligible MetalFX FG frames off the submit thread. Unset it or use `0` to restore the original synchronous path. A warm-up frame, a missing depth/motion snapshot or unsupported FG stays on the original path. The queue cannot run more than one pair ahead: submit can encode the next game frame, but its next present waits if the previous pair is still using the staging textures.
+- This preserves all final filters, overlays and pixel dimensions. The cost is two private BGRA8 textures (about 37.5 MiB total at 3008×1632) and one exact-size GPU copy pass for each displayed picture. This can offset any savings from moving the wait. No global change to the render scale, Retina, temporal upscaler or VSync.
+- With async enabled, `async_fg` lines report total worker drawable acquisition time, submit wait for the previous pair, and misses, every 120 jobs. These are not input-to-display latency or shader execution time. Resize/unavailable surfaces may discard stale pictures instead of stretching them; the next real picture is not delayed for a missing generated one.
+- Independently, `WINMAC_FG_PACING=balanced` requests spacing of half the smoothed previous game-frame interval (clamped to 4–30 ms). The default is unchanged at 35% clamped to 4–14 ms. Balanced can make displayed intervals more even **but also delay the real picture**. Neither doubles real FPS nor guarantees even scanout. Leave display sync at its default when comparing.
+- Compare async off/on alone using the same warm gameplay scene; then compare pacing separately. Compare real frame intervals and tails, not just the HUD's total including generated frames. The headless regression `sh tools/macos/tests/async-present.sh` checks scheduling and exact pixel copies on Metal, not the game's frame times or a physical display.
