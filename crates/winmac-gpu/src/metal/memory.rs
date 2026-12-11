@@ -20,6 +20,9 @@ use std::sync::{Mutex, RwLock};
 
 use super::Handle;
 
+#[path = "grave_smoothing.rs"]
+pub(super) mod grave_smoothing;
+
 /// One wrapped range.
 #[derive(Debug)]
 pub(crate) struct Wrap {
@@ -1197,7 +1200,31 @@ static GRAVE: Mutex<VecDeque<(u64, Gone)>> = Mutex::new(VecDeque::new());
 /// What [`GRAVE`] keeps: a Metal object, or memory of ours to free.
 enum Gone {
     Object(super::Handle),
+    /// An independently owned, no-copy Metal wrap of at most 256 KiB.
+    /// Distinct only until spent; then it follows the stock object path.
+    SmallWrap(super::Handle),
     Memory(usize),
+}
+
+impl Gone {
+    fn kind(&self) -> grave_smoothing::Kind {
+        match self {
+            Self::SmallWrap(_) => grave_smoothing::Kind::SmallWrap,
+            Self::Object(_) => grave_smoothing::Kind::Object,
+            Self::Memory(_) => grave_smoothing::Kind::Memory,
+        }
+    }
+
+    fn spend_deferral(&mut self) {
+        if let Self::SmallWrap(handle) = *self {
+            *self = Self::Object(handle);
+        }
+    }
+}
+
+fn smooth_wrap_retirement() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("WINMAC_METAL_SMOOTH_WRAP_RETIRE").is_some_and(|v| v == "1"))
 }
 
 /// Frames a gone object waits before its release.
@@ -1205,7 +1232,13 @@ const GRAVE_FRAMES: u64 = 4;
 
 /// Releases `handle` once no list may still name it ([`GRAVE`]).
 pub(crate) fn bury(handle: super::Handle) {
+    bury_object(handle, Gone::Object(handle));
+}
+
+fn bury_object(handle: super::Handle, item: Gone) {
     // Named by a recorded segment or in-flight submission: released once none does.
+    // A pinned wrap deliberately loses smoothing eligibility: unpin puts it
+    // back on the ordinary grave path, with a fresh completion grace period.
     {
         let mut state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let state = state.get_or_insert_with(PinState::default);
@@ -1214,7 +1247,7 @@ pub(crate) fn bury(handle: super::Handle) {
             return;
         }
     }
-    GRAVE.lock().unwrap_or_else(|e| e.into_inner()).push_back((crate::frame::current(), Gone::Object(handle)));
+    GRAVE.lock().unwrap_or_else(|e| e.into_inner()).push_back((crate::frame::current(), item));
 }
 
 /// Releases a texture buffer view over title memory once no list may still name it.
@@ -1224,7 +1257,15 @@ pub(crate) fn bury_view(handle: super::Handle) {
 
 /// Releases a wrap or span once no list may still name it.
 fn bury_wrap(w: &Wrap) {
-    bury(w.handle);
+    // Owned zero-offset wraps/spans are native bytes-no-copy buffers of
+    // exactly `len`. Never guess at shared heaps, views, or other objects.
+    if smooth_wrap_retirement() && w.owned && w.base_offset == 0
+        && (1..=grave_smoothing::MAX_WRAP_BYTES).contains(&w.len)
+    {
+        bury_object(w.handle, Gone::SmallWrap(w.handle));
+    } else {
+        bury(w.handle);
+    }
 }
 
 /// Frees memory of ours at `at` (a `VirtualAlloc`) once no list may still
@@ -1350,6 +1391,11 @@ fn note_miss() {
     });
 }
 
+/// Replay the pin a cache miss gets through translate(), under BUILDING.read().
+pub(crate) fn pin(handle: super::Handle) {
+    collect(handle);
+}
+
 fn collect(handle: super::Handle) {
     SINK.with(|s| {
         if let Some(pins) = s.borrow_mut().as_mut()
@@ -1403,8 +1449,9 @@ pub(crate) fn finished_frame() -> u64 {
 pub(crate) fn reap(frame: u64, last_serial: u64) {
     // mac (`WINMAC_METAL_GOVERNOR`): the device's memory, looked at once a frame; past its target the pass runs
     // without waiting for its turn.
-    let for_target = super::governor::look(frame);
-    if (frame.is_multiple_of(15) || for_target) && frame > 0 {
+    let smoothing = smooth_wrap_retirement();
+    let look = super::governor::look(frame, smoothing);
+    if (frame.is_multiple_of(15) || look.pressure_pass) && frame > 0 {
         super::texture::evict_unused(frame);
     }
     let Some(m) = super::metal() else { return };
@@ -1421,12 +1468,30 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
     }
     let Some(finished) = finished else { return };
     FINISHED.store(finished, Ordering::Relaxed);
+    // Only the current call's verified memory sample can enable a
+    // deferral. Cached figures may veto it, but cannot supply headroom.
+    let can_smooth = look.fresh_memory.is_some()
+        && grave_smoothing::has_headroom(
+            frame,
+            finished,
+            look.fresh_memory,
+            look.pressure_pass || super::governor::over() != 0 || m.errors() != 0,
+        );
     let mut popped = Vec::new();
     {
         let mut grave = GRAVE.lock().unwrap_or_else(|e| e.into_inner());
-        while grave.front().is_some_and(|&(at, _)| at + GRAVE_FRAMES <= finished) {
-            if let Some((_, item)) = grave.pop_front() {
-                popped.push(item);
+        if let Some(split) = grave_smoothing::split(&grave, finished, GRAVE_FRAMES, can_smooth, Gone::kind) {
+            // These were already safe by the completion frontier. Leave the
+            // FIFO tail queued and make it ineligible for another deferral.
+            for (_, item) in grave.iter_mut().skip(split.release_now).take(split.defer) {
+                item.spend_deferral();
+            }
+            popped.extend(grave.drain(..split.release_now).map(|(_, item)| item));
+        } else {
+            while grave.front().is_some_and(|&(at, _)| at + GRAVE_FRAMES <= finished) {
+                if let Some((_, item)) = grave.pop_front() {
+                    popped.push(item);
+                }
             }
         }
     }
@@ -1437,7 +1502,7 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
     let mut memories = Vec::new();
     for item in popped {
         match item {
-            Gone::Object(h) => objects.push(h),
+            Gone::Object(h) | Gone::SmallWrap(h) => objects.push(h),
             Gone::Memory(at) => memories.push(at),
         }
     }

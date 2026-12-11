@@ -277,8 +277,47 @@ impl Metal {
     /// A compute pipeline from a DXIL container that carries its root
     /// signature.
     pub(crate) fn compute_pipeline(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
+        self.compute_pipeline_kind(dxil, 0)
+    }
+
+    /// The existing packet layout is unchanged. Only a bridge that knows
+    /// this version can echo the token after checking the native PSO.
+    pub(crate) fn compute_larp_wave_pair_v1(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
+        self.compute_pipeline_kind(dxil, bridge::LARP_WAVE_PAIR_V1)
+    }
+
+    /// No second handle: the bridge owns the optional PSO on the stock object.
+    /// An old bridge rejects the distinct token, and no stock field is changed.
+    pub(crate) fn attach_shadow922e_wavepack(&self, stock: ComputePipeline, dxil: &[u8]) -> Result<(), String> {
+        if stock.handle == 0 || stock.threads != [8, 16, 1] {
+            return Err("922e stock geometry unverified".into());
+        }
         let mut a = PipelineArgs {
-            kind: 0,
+            kind: bridge::SHADOW922E_ATTACH_V1,
+            dxil: dxil.as_ptr() as u64,
+            len: dxil.len() as u64,
+            ok: 0,
+            handle: stock.handle,
+            threads: stock.threads,
+            convert_us: 0,
+            build_us: 0,
+            err: [0; 256],
+        };
+        // SAFETY: stock is an owned and not-yet-published bridge PSO; dxil
+        // and the ABI packet live across the synchronous call.
+        unsafe { self.bridge.call(Call::Pipeline, &mut a) };
+        if a.ok == bridge::SHADOW922E_ATTACH_V1 && a.handle == stock.handle && a.threads == stock.threads {
+            Ok(())
+        } else {
+            // `handle` was borrowed as an input: never release it on refusal.
+            let reason = bridge::text(&a.err);
+            Err(if reason.is_empty() { "922e bridge attachment not verified".into() } else { reason })
+        }
+    }
+
+    fn compute_pipeline_kind(&self, dxil: &[u8], kind: u64) -> Result<ComputePipeline, String> {
+        let mut a = PipelineArgs {
+            kind,
             dxil: dxil.as_ptr() as u64,
             len: dxil.len() as u64,
             ok: 0,
@@ -290,8 +329,16 @@ impl Metal {
         };
         // SAFETY: the entry's struct; `dxil` outlives the call.
         unsafe { self.bridge.call(Call::Pipeline, &mut a) };
-        if a.ok == 0 {
-            return Err(bridge::text(&a.err));
+        if kind == 0 {
+            if a.ok == 0 {
+                return Err(bridge::text(&a.err));
+            }
+        } else if a.ok != bridge::LARP_WAVE_PAIR_V1 || a.handle == 0 || a.threads != [64, 1, 1] {
+            if a.handle != 0 {
+                self.release(a.handle);
+            }
+            let reason = bridge::text(&a.err);
+            return Err(if reason.is_empty() { "compute pipeline version/geometry not verified".into() } else { reason });
         }
         tracing::debug!(convert_us = a.convert_us, build_us = a.build_us, "metal: compute pipeline");
         Ok(ComputePipeline { handle: a.handle, threads: a.threads })
@@ -620,10 +667,16 @@ impl Metal {
     /// The device's memory now (`governor`): `target` is what the layer
     /// aims to stay under, 0 for none; with `detail` the pools are counted.
     pub(crate) fn memory(&self, target: u64, detail: bool) -> bridge::MemoryArgs {
+        self.memory_with_status(target, detail).1
+    }
+
+    /// For opt-in policies that must distinguish a valid snapshot from an
+    /// unavailable bridge call. No second memory query.
+    fn memory_with_status(&self, target: u64, detail: bool) -> (i32, bridge::MemoryArgs) {
         let mut args = bridge::MemoryArgs { target, detail: u64::from(detail), ..Default::default() };
         // SAFETY: the entry's struct.
-        unsafe { self.bridge.call(Call::Memory, &mut args) };
-        args
+        let status = unsafe { self.bridge.call(Call::Memory, &mut args) };
+        (status, args)
     }
 
     /// The size and alignment a private texture of `desc` takes in a heap
@@ -794,6 +847,7 @@ impl Metal {
                 skipped = crate::pipeline::take_pending_skips(),
                 "metal frame summary"
             );
+            crate::descriptor::metal::log_session_shadow(frame, frames);
             if let Some(line) = crate::exception_sites::line(frames) {
                 tracing::info!("{line}");
                 // With it, the guard lock's waits and the protection calls a frame, as the D3D12 host's frame line has them.

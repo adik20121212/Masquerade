@@ -115,7 +115,7 @@ fn bytes_of(value: Option<&str>, unit: u64) -> u64 {
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crate::switch::on("WINMAC_METAL_GOVERNOR");
+        let on = crate::switch::on("WINMAC_METAL_GOVERNOR") || protect_targets();
         if on {
             let asked = asked();
             tracing::info!(
@@ -128,6 +128,29 @@ pub(crate) fn on() -> bool {
         }
         on
     })
+}
+
+/// LARP-inspired opt-in: leave space for the next transient frame-target
+/// allocation before streaming caches fill the budget. Resident targets
+/// stay in the existing Metal set; this is not an OS residency priority.
+pub(crate) fn protect_targets() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("WINMAC_METAL_PROTECT_TARGETS"))
+}
+
+fn pressure_target(f: Figures, live_alias: u64, protect: bool) -> u64 {
+    let target = f.target();
+    if !protect {
+        return target;
+    }
+    // Extra headroom for another placement, not a second accounting of
+    // resident bytes. Limit the reserve on small working sets.
+    let reserve = live_alias.clamp(256 << 20, 768 << 20).min(f.budget / 16);
+    target.saturating_sub(reserve)
+}
+
+fn soft_target(f: Figures) -> u64 {
+    pressure_target(f, super::poolheap::live_heap_bytes(), protect_targets())
 }
 
 /// The budget named for the run, in bytes; 0: the system's.
@@ -166,13 +189,13 @@ pub(crate) fn figures() -> Option<Figures> {
 /// another asker of the device's memory hands the bridge so that it does
 /// not take the governor's away (`super::poolheap`'s line).
 pub(crate) fn target_now() -> u64 {
-    figures().map_or(0, |f| f.target())
+    figures().map_or(0, soft_target)
 }
 
 /// The bytes the use is past the target by, with what was made since the
 /// look; 0 at or under it, before the first look, and with the governor off.
 pub(crate) fn over() -> u64 {
-    figures().map_or(0, |f| f.over(GROWN.load(Relaxed)))
+    figures().map_or(0, |f| f.used.saturating_add(GROWN.load(Relaxed)).saturating_sub(soft_target(f)))
 }
 
 /// A texture of `bytes` is made in the texture heaps: counted with the
@@ -183,7 +206,7 @@ pub(crate) fn growing(bytes: u64) {
         return;
     }
     let grown = GROWN.fetch_add(bytes, Relaxed) + bytes;
-    if figures().is_some_and(|f| f.over(grown) > 0) {
+    if figures().is_some_and(|f| f.used.saturating_add(grown) > soft_target(f)) {
         ASKED_PASS.store(true, Relaxed);
     }
 }
@@ -219,21 +242,28 @@ struct Said {
 
 static SAID: std::sync::Mutex<Said> = std::sync::Mutex::new(Said { at: None, pruned: 0, peak: 0 });
 
+#[derive(Default)]
+pub(super) struct ReapLook {
+    pub(super) pressure_pass: bool,
+    /// Only the successful memory query in this call, never cached figures.
+    pub(super) fresh_memory: Option<super::memory::grave_smoothing::MemoryPoll>,
+}
+
 /// Once a frame, at its present (`super::memory::reap`): asks the bridge
-/// for the device's memory and holds it. True when the eviction pass is to
-/// run in this frame for the target's sake.
-pub(crate) fn look(frame: u64) -> bool {
+/// for the device's memory and holds it. The separate fresh snapshot is
+/// returned only to the opt-in wrap deferral policy.
+pub(super) fn look(frame: u64, need_fresh_memory: bool) -> ReapLook {
     if !on() {
-        return false;
+        return ReapLook::default();
     }
-    let Some(m) = super::metal() else { return false };
+    let Some(m) = super::metal() else { return ReapLook::default() };
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     let due = said.at.is_none_or(|at| at.elapsed() >= LINE_EVERY);
     // The target as the last look had it: the bridge gives empty heaps back above it.
-    let target = figures().map_or(0, |f| f.target());
-    let memory = m.memory(target, due);
+    let target = figures().map_or(0, soft_target);
+    let (transport_status, memory) = m.memory_with_status(target, due);
     if memory.working_set == 0 {
-        return false;
+        return ReapLook::default();
     }
     SYSTEM.store(memory.working_set, Relaxed);
     USED.store(memory.allocated, Relaxed);
@@ -241,7 +271,14 @@ pub(crate) fn look(frame: u64) -> bool {
     let f = Figures::new(memory.working_set, memory.allocated, asked());
     said.peak = said.peak.max(f.used);
     add(LOOKS, 1);
-    let over = f.over(0) > 0;
+    let soft = soft_target(f);
+    let over = f.used > soft;
+    if due && protect_targets() {
+        tracing::info!(frame, used_mib = f.used >> 20, cold_cache_target_mib = soft >> 20,
+            reserve_mib = f.target().saturating_sub(soft) >> 20,
+            alias_heaps_mib = super::poolheap::live_heap_bytes() >> 20,
+            "metal memory: protect frame targets before reclaiming cold caches");
+    }
     if over {
         add(LOOKS_OVER, 1);
     }
@@ -253,12 +290,20 @@ pub(crate) fn look(frame: u64) -> bool {
         *said = Said { at: Some(Instant::now()), pruned: memory.pruned, peak: f.used };
     }
     drop(said);
+    if due {
+        super::texture::log_retained_textures(frame);
+    }
     let pass = (over || ASKED_PASS.load(Relaxed)) && frame.is_multiple_of(EVICT_EVERY);
     if pass {
         ASKED_PASS.store(false, Relaxed);
         add(PASSES, 1);
     }
-    pass
+    let fresh_memory = if need_fresh_memory {
+        super::memory::grave_smoothing::verified_memory_poll(frame, transport_status, memory.working_set, f.used, soft)
+    } else {
+        None
+    };
+    ReapLook { pressure_pass: pass, fresh_memory }
 }
 
 fn gib(bytes: u64) -> f64 {
@@ -339,6 +384,18 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn target_protection_leaves_bounded_room_for_the_next_placement() {
+        let f = Figures::new(16 * GIB, 0, 0);
+        assert_eq!(pressure_target(f, 512 * MIB, false), f.target());
+        assert_eq!(pressure_target(f, 512 * MIB, true), f.target() - 512 * MIB);
+        assert_eq!(pressure_target(f, 0, true), f.target() - 256 * MIB);
+        assert_eq!(pressure_target(f, 3 * GIB, true), f.target() - 768 * MIB);
+        let small = Figures::new(2 * GIB, 0, 0);
+        assert_eq!(pressure_target(small, GIB, true), small.target() - 128 * MIB);
+        assert_eq!(pressure_target(Figures::new(100 * MIB, 0, 0), GIB, true), 0);
+    }
 
     #[test]
     fn the_target_is_the_budget_less_a_sixteenth_and_at_least_256_mib() {

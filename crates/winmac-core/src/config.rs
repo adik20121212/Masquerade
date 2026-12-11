@@ -138,18 +138,37 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
 
 /// `%LOCALAPPDATA%/winmac/<name>` (elsewhere the XDG or home cache).
 fn default_dir(name: &str) -> Result<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .context("cannot determine a user directory; set WINMAC_CACHE_DIR and WINMAC_DATA_DIR")?;
+    let base = default_base(
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+        std::env::var_os("XDG_CACHE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+    .context("cannot determine a user directory; set WINMAC_CACHE_DIR and WINMAC_DATA_DIR")?;
     Ok(base.join("winmac").join(name))
+}
+
+// LarpCity RC4 (#5313): implicit data/cache paths must not follow the cwd.
+fn default_base(local: Option<&std::ffi::OsStr>, xdg: Option<&std::ffi::OsStr>, home: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let absolute = |value: Option<&std::ffi::OsStr>| value.map(PathBuf::from).filter(|p| p.is_absolute());
+    absolute(local).or_else(|| absolute(xdg)).or_else(|| absolute(home).map(|p| p.join(".cache")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::OsString;
+
+    #[test]
+    fn implicit_bases_ignore_empty_and_relative_values() {
+        let home = std::env::current_dir().unwrap();
+        let xdg = home.join("xdg");
+        let local = home.join("local");
+        assert_eq!(default_base(Some(OsString::from("").as_os_str()), Some(xdg.as_os_str()), Some(home.as_os_str())), Some(xdg));
+        let relative = OsString::from("relative");
+        assert_eq!(default_base(Some(relative.as_os_str()), Some(relative.as_os_str()), Some(home.as_os_str())), Some(home.join(".cache")));
+        assert_eq!(default_base(Some(local.as_os_str()), None, None), Some(local));
+        assert_eq!(default_base(None, None, Some(relative.as_os_str())), None);
+    }
 
     #[test]
     fn environment_overrides_file() {

@@ -100,6 +100,7 @@ struct SlotMeta {
     /// view of (0: none). Such an entry is never kept: the handle's texture
     /// changes under it.
     mip: u64,
+    buffer: Option<BufferWrap>,
 }
 
 /// `WINMAC_METAL_VIEW_CACHE=1`: the entries made
@@ -148,6 +149,87 @@ struct ResolvedCachedView {
     level: u8,
     texture: Option<Arc<crate::metal::texture::MetalTexture>>,
     depth: Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
+    buffer: Option<BufferWrap>,
+}
+
+/// WinMac 875d165 (Farhan Akhtar), backported for the Beta layout.
+/// Cache only complete inline records, not table views: a resource release can
+/// invalidate those without moving a wrap. Never retain a mip or shadow view.
+fn buffer_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("WINMAC_METAL_BUFFER_CACHE"))
+}
+
+fn inline_buffer_candidate(generation: u32) -> bool {
+    matches!(super::inline::kind(generation), super::inline::CONSTANT | super::inline::PLACED)
+}
+
+#[derive(Clone, Copy)]
+struct BufferWrap {
+    id: u64,
+    handle: Handle,
+    address: u64,
+    bytes: u64,
+}
+
+/// Separate from CachedMetalView: do not enlarge the shared texture table.
+#[derive(Clone, Copy)]
+struct BufferRecord {
+    entry: Entry,
+    words: [u32; 4],
+    stride_val: u32,
+    null_view: u64,
+    wrap: BufferWrap,
+}
+
+const BUFFER_CACHE_CAP: usize = 8192;
+
+/// A hasher for record keys (64 bits already spread over generation and index): one multiply.
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl std::hash::Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (n ^ (n >> 29)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+type KeyMap<V> = HashMap<u64, V, std::hash::BuildHasherDefault<KeyHasher>>;
+
+
+#[derive(Default)]
+struct BufferShard {
+    epoch: u64,
+    entries: KeyMap<BufferRecord>,
+}
+
+impl BufferShard {
+    fn get(&self, key: u64, epoch: u64) -> Option<BufferRecord> {
+        if self.epoch != epoch {
+            return None;
+        }
+        self.entries.get(&key).copied()
+    }
+
+    fn keep(&mut self, key: u64, epoch: u64, rec: BufferRecord) {
+        if self.epoch != epoch || self.entries.len() >= BUFFER_CACHE_CAP {
+            self.entries.clear();
+            self.epoch = epoch;
+        }
+        self.entries.insert(key, rec);
+    }
+}
+
+thread_local! {
+    static BUFFER_CACHE: std::cell::RefCell<BufferShard> = std::cell::RefCell::new(BufferShard::default());
 }
 
 /// Kept entries by view index: shard `i % 64`, place `i / 64`.
@@ -186,6 +268,7 @@ fn resolve_cached_entry(cached: &CachedMetalView, sampler: bool, frame: u64) -> 
         level: cached.level,
         texture,
         depth,
+        buffer: None,
     })
 }
 
@@ -743,8 +826,9 @@ impl MetalHeap {
                     drop_item = self.clear_in_stripe(&mut stripe, idx);
                     None
                 } else if let Some(hit) = self.cached_view(cache, i, generation, frame) {
-                    drop_item = self.write_cached_in_stripe(&mut stripe, idx, key, hit);
-                    None
+                    let (d, n) = self.write_cached_in_stripe(&mut stripe, idx, key, hit);
+                    drop_item = d;
+                    n
                 } else {
                     forgot_before = super::views_forgot();
                     let view = view_at(i, generation);
@@ -794,8 +878,12 @@ impl MetalHeap {
                             drops.push(d);
                         }
                     } else if let Some(hit) = self.cached_view(cache, i, generation, frame) {
-                        if let Some(d) = self.write_cached_in_stripe(&mut stripe, idx, key, hit) {
+                        let (d, n) = self.write_cached_in_stripe(&mut stripe, idx, key, hit);
+                        if let Some(d) = d {
                             drops.push(d);
+                        }
+                        if let Some(u) = n {
+                            noted.push(u);
                         }
                     } else {
                         stripe_live.push((idx, key));
@@ -964,6 +1052,18 @@ impl MetalHeap {
             0
         };
         let has_view = view.is_some();
+        // BUILDING.read() spans both translation and insertion. A wrap cannot
+        // move until the guard is released. Hits must also hold that guard.
+        if cache && !self.sampler && inline_buffer_candidate(generation) && buffer_cache_on()
+            && let Some(wrap) = meta.buffer
+            && wrap_id != 0 && wrap.handle != 0 && meta.missed_va == 0 && !revisit && meta.mip == 0
+            && new_texback.is_none() && new_tex.is_none() && new_depth.is_none() && meta.cache_owner.is_none()
+            && self.memory.is_some() && self.strides.is_some()
+        {
+            let epoch = crate::metal::memory::move_epoch();
+            let rec = BufferRecord { entry, words, stride_val, null_view, wrap };
+            BUFFER_CACHE.with(|cache| cache.borrow_mut().keep(key, epoch, rec));
+        }
         let cached = (cache
             && has_view
             && self.cacheable(generation)
@@ -1090,6 +1190,22 @@ impl MetalHeap {
 
     /// The kept entry of view `(i, generation)` for this heap, if kept and live.
     fn cached_view(&self, cache: bool, i: u32, generation: u32, frame: u64) -> Option<ResolvedCachedView> {
+        if cache && !self.sampler && inline_buffer_candidate(generation) && buffer_cache_on() {
+            let key = u64::from(generation) << 32 | u64::from(i);
+            let epoch = crate::metal::memory::move_epoch();
+            if let Some(c) = BUFFER_CACHE.with(|cache| cache.borrow().get(key, epoch)) {
+                return Some(ResolvedCachedView {
+                    entry: c.entry,
+                    words: c.words,
+                    stride_val: c.stride_val,
+                    null_view: c.null_view,
+                    level: 0,
+                    texture: None,
+                    depth: None,
+                    buffer: Some(c.wrap),
+                });
+            }
+        }
         if !cache || !self.cacheable(generation) {
             return None;
         }
@@ -1104,7 +1220,7 @@ impl MetalHeap {
 
     /// Writes kept entry `hit` for `key` into slot `index` while holding
     /// `BUILDING.read()` and its stripe lock: [`write_view_in_stripe`] for a
-    /// view of no wrap, with the entry already made.
+    /// view with the entry already made; a buffer still needs its pin and use.
     #[allow(clippy::type_complexity)]
     fn write_cached_in_stripe(
         &self,
@@ -1112,11 +1228,14 @@ impl MetalHeap {
         index: u32,
         key: u64,
         hit: ResolvedCachedView,
-    ) -> Option<(
-        Option<super::ViewPin>,
-        Option<Arc<crate::metal::texture::MetalTexture>>,
-        Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
-    )> {
+    ) -> (
+        Option<(
+            Option<super::ViewPin>,
+            Option<Arc<crate::metal::texture::MetalTexture>>,
+            Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
+        )>,
+        Option<(u64, u32)>,
+    ) {
         let idx_u = index as usize;
         let bit = 1u64 << (idx_u & 63);
         let had_tex = (self.tex_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0;
@@ -1126,7 +1245,13 @@ impl MetalHeap {
             crate::metal::texture::note_slot_level(old, self.slot_levels[idx_u].load(Ordering::Relaxed), false);
         }
         self.slot_nulls[idx_u].store(hit.null_view, Ordering::Relaxed);
-        self.slot_wraps[idx_u].store(0, Ordering::Relaxed);
+        let noted = hit.buffer.and_then(|w| {
+            crate::metal::memory::pin(w.handle);
+            pages::name_holding(w.address, w.bytes);
+            let chunk = index >> WRAP_CHUNK_SHIFT;
+            (!self.chunk_has_wrap(chunk, w.id)).then_some((w.id, chunk))
+        });
+        self.slot_wraps[idx_u].store(hit.buffer.map_or(0, |w| w.id), Ordering::Relaxed);
         if let Some(new) = hit.texture.as_ref() {
             crate::metal::texture::note_slot_level(new, hit.level, true);
             self.slot_levels[idx_u].store(hit.level, Ordering::Relaxed);
@@ -1178,7 +1303,7 @@ impl MetalHeap {
             unsafe { strides.at.cast::<u32>().add(idx_u).write_volatile(hit.stride_val) };
         }
         self.keys[idx_u].store(key, Ordering::Release);
-        (old_tex.is_some() || old_depth.is_some()).then_some((None, old_tex, old_depth))
+        ((old_tex.is_some() || old_depth.is_some()).then_some((None, old_tex, old_depth)), noted)
     }
 
     /// Writes slot `index`'s entry, or with `WINMAC_METAL_LATE_ENTRIES` has
@@ -1273,7 +1398,7 @@ impl MetalHeap {
             } else if tag != VIEW_TAG || key == 0 {
                 (self.clear_in_stripe(&mut stripe, index), None)
             } else if let Some(hit) = self.cached_view(cache, i, generation, frame) {
-                (self.write_cached_in_stripe(&mut stripe, index, key, hit), None)
+                self.write_cached_in_stripe(&mut stripe, index, key, hit)
             } else {
                 let forgot_before = super::views_forgot();
                 let view = view_at(i, generation);
@@ -2184,6 +2309,9 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
     let entry = match place {
         Some(p) => {
             meta.wrap_id = p.wrap_id;
+            if (p.left as u64) >= size {
+                meta.buffer = Some(BufferWrap { id: p.wrap_id, handle: p.handle, address: at + offset, bytes: size });
+            }
             if typed.is_none() && (p.left as u64) < size {
                 // Cut short: the slot is made again when the rest arrives.
                 meta.missed_va = cut_waits_on(at + offset, size);
@@ -2207,6 +2335,7 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
             // where D3D12's null view takes it. A stand-in of the format's
             // kind reads 0 and takes the writes.
             Err(why) => {
+                meta.buffer = None;
                 if why == 3 && at + offset != 0 {
                     meta.missed_va = at + offset;
                 }
@@ -2540,6 +2669,9 @@ pub(crate) fn refresh_shadow_typed() {
     if mode == Mode::Off || SHADOW_TYPED_COUNT.load(Ordering::Relaxed) == 0 {
         return;
     }
+    let observe = mode == Mode::Spans && session_shadow_enabled();
+    let mut observed = ShadowRefreshMetrics::default();
+    let start = observe.then(std::time::Instant::now);
     let guard = SHADOW_TYPED.read().unwrap_or_else(|e| e.into_inner());
     let Some(map) = guard.as_ref() else { return };
     if mode == Mode::All {
@@ -2553,37 +2685,60 @@ pub(crate) fn refresh_shadow_typed() {
         return;
     }
     // One refresh at a time uses the plan (refreshes from two queues wrote the same buffers before, too).
-    let mut plan = SHADOW_PLAN.lock().unwrap_or_else(|e| e.into_inner());
-    let plan = &mut *plan;
+    let mut plan_guard = SHADOW_PLAN.lock().unwrap_or_else(|e| e.into_inner());
+    let plan = &mut *plan_guard;
+    observed.lock_ns = elapsed_ns(start);
+
     // The generation moves under the write lock with every shadow made or gone, so read here under the read lock it
     // tells whether the plan's buffers are all still live.
     let generation = SHADOW_GENERATION.load(Ordering::Relaxed);
     if plan.generation != Some(generation) {
+        let rebuild = observe.then(std::time::Instant::now);
         plan.items.clear();
         for shadows in map.values() {
             plan.items.extend(shadows.values().map(|s| s.source));
         }
         plan.spans = plan_spans(&mut plan.items);
         plan.generation = Some(generation);
+        if observe {
+            let (required, holes, repeated) = span_coverage(&plan.items, &plan.spans);
+            plan.coverage = (required, holes, repeated);
+            observed.rebuild_ns = elapsed_ns(rebuild);
+            observed.rebuilds = 1;
+        }
     }
     let (mut calls, mut bytes, mut changed) = (0u64, 0u64, 0u64);
+    let span_work = observe.then(std::time::Instant::now);
     for &(start, len, ref range) in &plan.spans {
-        plan.tmp.resize(len, 0);
+        let tmp = shadow_scratch(&mut plan.tmp, len);
         calls += 1;
         bytes += len as u64;
-        let whole = crate::host::read_into(start as *const u8, &mut plan.tmp[..len]);
+        let reading = observe.then(std::time::Instant::now);
+        let whole = crate::host::read_into(start as *const u8, tmp);
+        observed.read_ns += elapsed_ns(reading);
+        if observe && !whole {
+            observed.failed_spans += 1;
+        }
         for &(address, n, cpu, widen) in &plan.items[range.clone()] {
             let src = if whole {
                 let at = (address - start) as usize;
-                &plan.tmp[at..at + n]
+                &tmp[at..at + n]
             } else {
                 // A page of the run is not readable: each shadow alone, as `1` reads them.
                 calls += 1;
-                plan.one.resize(n, 0);
-                if !crate::host::read_into(address as *const u8, &mut plan.one[..n]) {
+                let one = shadow_scratch(&mut plan.one, n);
+                let reading = observe.then(std::time::Instant::now);
+                let ok = crate::host::read_into(address as *const u8, one);
+                if observe {
+                    observed.read_ns += elapsed_ns(reading);
+                    observed.fallback_calls += 1;
+                    observed.fallback_bytes += n as u64;
+                    observed.failed_fallbacks += u64::from(!ok);
+                }
+                if !ok {
                     continue;
                 }
-                &plan.one[..n]
+                &one[..n]
             };
             let dst_len = widen.map_or(n, |_| n / 12 * 16);
             // SAFETY: `cpu` is a live shadow's Metal shared buffer memory of at least `dst_len` bytes: the plan was
@@ -2592,9 +2747,38 @@ pub(crate) fn refresh_shadow_typed() {
             changed += copy_if_changed(src, dst, widen) as u64;
         }
     }
-    let note = (plan.items.len(), plan.spans.len(), calls, bytes, changed);
+    // These totals are already protected by the plan lock. Snapshot the
+    // window before unlocking; no tracing sink or metrics lock runs under it.
+    let note = plan.window.record(calls, bytes, changed).map(|means| (plan.items.len(), plan.spans.len(), means));
+    if observe {
+        // Includes loop overhead and scratch preparation as well as comparison and writes.
+        observed.span_nonread_ns = elapsed_ns(span_work).saturating_sub(observed.read_ns);
+        let (required, holes, repeated) = plan.coverage;
+        observed.refreshes = 1;
+        observed.calls = calls;
+        observed.span_bytes = bytes;
+        observed.required_bytes = required;
+        observed.hole_bytes = holes;
+        observed.repeated_bytes = repeated;
+        observed.changed = changed;
+    }
+    drop(plan_guard);
     drop(guard);
-    shadow_refresh_note(note);
+    if let Some((shadows, spans, means)) = note {
+        shadow_refresh_note(shadows, spans, means);
+    }
+    if observe {
+        SESSION_SHADOW.lock().unwrap_or_else(|e| e.into_inner()).add(observed);
+    }
+}
+
+/// Retain previous scratch contents across shorter reads. Only successful reads
+/// supply bytes to the views, so zero-initializing their destination again is unnecessary.
+fn shadow_scratch(bytes: &mut Vec<u8>, len: usize) -> &mut [u8] {
+    if len > bytes.len() {
+        bytes.resize(len, 0);
+    }
+    &mut bytes[..len]
 }
 
 /// mac: shadows lying closer than this to the run before them are read with it (`WINMAC_METAL_SHADOW_REFRESH=spans`).
@@ -2612,9 +2796,11 @@ struct ShadowPlan {
     spans: Vec<(u64, usize, std::ops::Range<usize>)>,
     tmp: Vec<u8>,
     one: Vec<u8>,
+    coverage: (u64, u64, u64),
+    window: ShadowRefreshWindow,
 }
 static SHADOW_PLAN: Mutex<ShadowPlan> =
-    Mutex::new(ShadowPlan { generation: None, items: Vec::new(), spans: Vec::new(), tmp: Vec::new(), one: Vec::new() });
+    Mutex::new(ShadowPlan { generation: None, items: Vec::new(), spans: Vec::new(), tmp: Vec::new(), one: Vec::new(), coverage: (0, 0, 0), window: ShadowRefreshWindow([0; 4]) });
 
 /// Sorts `items` (title address, bytes, ...) by address and cuts them into runs read with one call: (start, bytes,
 /// the items in it). A shadow joins the run before it when it starts within [`SPAN_GAP`] of its end and the run stays
@@ -2637,6 +2823,77 @@ fn plan_spans<T>(items: &mut [(u64, usize, usize, T)]) -> Vec<(u64, usize, std::
     spans
 }
 
+// LarpCity RC4's session watch / copy accounting, adapted to Metal. The
+// sorted plan is unchanged; coverage is calculated only at plan rebuild.
+fn span_coverage<T>(items: &[(u64, usize, usize, T)], spans: &[(u64, usize, std::ops::Range<usize>)]) -> (u64, u64, u64) {
+    fn union(ranges: impl Iterator<Item = (u64, usize)>) -> u64 {
+        let (mut high, mut bytes) = (0u64, 0u64);
+        for (start, len) in ranges {
+            let end = start.saturating_add(len as u64);
+            bytes += end.saturating_sub(start.max(high));
+            high = high.max(end);
+        }
+        bytes
+    }
+    let required = union(items.iter().map(|&(start, len, _, _)| (start, len)));
+    let covered = union(spans.iter().map(|&(start, len, _)| (start, len)));
+    let requested = spans.iter().map(|&(_, len, _)| len as u64).sum::<u64>();
+    (required, covered.saturating_sub(required), requested.saturating_sub(covered))
+}
+
+fn elapsed_ns(start: Option<std::time::Instant>) -> u64 {
+    start.map_or(0, |t| t.elapsed().as_nanos() as u64)
+}
+
+fn session_shadow_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("WINMAC_METAL_SESSION_WATCH"))
+}
+
+macro_rules! refresh_metrics {
+    ($($field:ident),+ $(,)?) => {
+        #[derive(Default)]
+        struct ShadowRefreshMetrics { $($field: u64),+ }
+        impl ShadowRefreshMetrics {
+            const EMPTY: Self = Self { $($field: 0),+ };
+            fn add(&mut self, other: Self) { $(self.$field += other.$field;)+ }
+        }
+    }
+}
+refresh_metrics!(refreshes, calls, span_bytes, required_bytes, hole_bytes, repeated_bytes,
+    fallback_calls, fallback_bytes, failed_spans, failed_fallbacks, changed, lock_ns,
+    read_ns, span_nonread_ns, rebuild_ns, rebuilds);
+static SESSION_SHADOW: Mutex<ShadowRefreshMetrics> = Mutex::new(ShadowRefreshMetrics::EMPTY);
+
+pub(crate) fn log_session_shadow(frame: u64, frames: f64) {
+    if !session_shadow_enabled() {
+        return;
+    }
+    let m = std::mem::take(&mut *SESSION_SHADOW.lock().unwrap_or_else(|e| e.into_inner()));
+    if m.refreshes == 0 {
+        return;
+    }
+    let per = |value: u64| value as f64 / frames;
+    let mib = |value| per(value) / 1048576.0;
+    let ms = |value| per(value) / 1e6;
+    tracing::info!(
+        frame,
+        refreshes_per_frame = format_args!("{:.2}", per(m.refreshes)),
+        calls_per_frame = format_args!("{:.1}", per(m.calls)),
+        requested_mib_per_frame = format_args!("{:.2}", mib(m.span_bytes)),
+        required_mib_per_frame = format_args!("{:.2}", mib(m.required_bytes)),
+        holes_mib_per_frame = format_args!("{:.2}", mib(m.hole_bytes)),
+        repeated_mib_per_frame = format_args!("{:.2}", mib(m.repeated_bytes)),
+        fallback_mib_per_frame = format_args!("{:.2}", mib(m.fallback_bytes)),
+        m.fallback_calls, m.failed_spans, m.failed_fallbacks, m.changed, m.rebuilds,
+        lock_ms = format_args!("{:.3}", ms(m.lock_ns)),
+        read_ms = format_args!("{:.3}", ms(m.read_ns)),
+        span_nonread_ms = format_args!("{:.3}", ms(m.span_nonread_ns)),
+        rebuild_ms = format_args!("{:.3}", ms(m.rebuild_ns)),
+        "metal session watch: typed shadow refresh (CPU sums per real frame, not elapsed frame time)"
+    );
+}
+
 /// Puts the title's bytes `src` into a shadow's `dst` (widened 12 -> 16 bytes an element, the fourth word `w`, when
 /// `widen` is `Some(w)`) if they differ from what it holds: whether they did.
 fn copy_if_changed(src: &[u8], dst: &mut [u8], widen: Option<u32>) -> bool {
@@ -2650,11 +2907,19 @@ fn copy_if_changed(src: &[u8], dst: &mut [u8], widen: Option<u32>) -> bool {
             true
         }
         Some(w) => {
+            let alpha = u64::from(w) << 32;
+            let w = w.to_le_bytes();
             let mut changed = false;
-            for (s, d) in src.chunks_exact(12).zip(dst.chunks_exact_mut(16)) {
-                if d[..12] != *s || d[12..] != w.to_le_bytes() {
+            for (s, d) in src.as_chunks::<12>().0.iter().zip(dst.as_chunks_mut::<16>().0) {
+                // Compare two words without a side branch for alpha. Most
+                // texels are unchanged; keep the same two writes on a miss.
+                let rgb0 = u64::from_le_bytes(s[..8].try_into().unwrap());
+                let rgb1 = u64::from(u32::from_le_bytes(s[8..].try_into().unwrap())) | alpha;
+                let have0 = u64::from_le_bytes(d[..8].try_into().unwrap());
+                let have1 = u64::from_le_bytes(d[8..].try_into().unwrap());
+                if (rgb0 ^ have0) | (rgb1 ^ have1) != 0 {
                     d[..12].copy_from_slice(s);
-                    d[12..].copy_from_slice(&w.to_le_bytes());
+                    d[12..].copy_from_slice(&w);
                     changed = true;
                 }
             }
@@ -2665,20 +2930,54 @@ fn copy_if_changed(src: &[u8], dst: &mut [u8], widen: Option<u32>) -> bool {
 
 /// `WINMAC_METAL_SHADOW_REFRESH=spans`: a line every 4096 refreshes, of the last one's shadows and runs and the
 /// average reads, bytes and changed shadows a refresh since the line before.
-fn shadow_refresh_note((shadows, spans, calls, bytes, changed): (usize, usize, u64, u64, u64)) {
-    static SUMS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-    let refresh = SUMS[0].fetch_add(1, Ordering::Relaxed) + 1;
-    SUMS[1].fetch_add(calls, Ordering::Relaxed);
-    SUMS[2].fetch_add(bytes, Ordering::Relaxed);
-    SUMS[3].fetch_add(changed, Ordering::Relaxed);
-    if refresh % 4096 == 0 {
-        let per = |i: usize| SUMS[i].swap(0, Ordering::Relaxed) as f64 / 4096.0;
-        let (calls, bytes, changed) = (per(1), per(2), per(3));
-        tracing::info!(
-            "metal shadow refresh: {shadows} shadows in {spans} runs; a refresh over the last 4096: {calls:.0} reads, {:.2} MiB, {changed:.0} shadows changed",
-            bytes / 1048576.0
-        );
+struct ShadowRefreshWindow([u64; 4]);
+
+impl ShadowRefreshWindow {
+    fn record(&mut self, calls: u64, bytes: u64, changed: u64) -> Option<[u64; 3]> {
+        for (sum, value) in self.0.iter_mut().zip([1, calls, bytes, changed]) {
+            *sum += value;
+        }
+        if self.0[0] != 4096 {
+            return None;
+        }
+        let [_, c, b, n] = std::mem::take(&mut self.0);
+        Some([c, b, n])
     }
+}
+
+fn shadow_refresh_note(shadows: usize, spans: usize, sums: [u64; 3]) {
+    let [calls, bytes, changed] = sums.map(|n| n as f64 / 4096.0);
+    tracing::info!(
+        "metal shadow refresh: {shadows} shadows in {spans} runs; a refresh over the last 4096: {calls:.0} reads, {:.2} MiB, {changed:.0} shadows changed",
+        bytes / 1048576.0
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn shadow_windows_are_disjoint_after_unlocking() {
+    let mut w = ShadowRefreshWindow([0; 4]);
+    for n in [1, 2] {
+        for _ in 1..4096 { assert!(w.record(n, 13, 0).is_none()); }
+        assert_eq!(w.record(n, 13, 0), Some([n * 4096, 13 * 4096, 0]));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shadow_scratch_reuses_tail_but_only_exposes_the_requested_bytes() {
+    let mut bytes = Vec::new();
+    shadow_scratch(&mut bytes, 256).fill(0xDE);
+    shadow_scratch(&mut bytes, 12).fill(0xAB);
+    assert_eq!(bytes.len(), 256, "short read must not shrink the scratch buffer");
+    let longer = shadow_scratch(&mut bytes, 56);
+    assert_eq!(longer.len(), 56, "a read must never include the unused tail");
+    assert_eq!(longer[..12], [0xAB; 12]);
+    assert_eq!(longer[12..], [0xDE; 44], "reused space was not zeroed again");
+
+    let largest = shadow_scratch(&mut bytes, 320);
+    assert_eq!(largest.len(), 320);
+    assert_eq!(largest[256..], [0; 64], "only newly allocated bytes are initialized");
 }
 
 /// A texture buffer for a typed view of `size` bytes of title memory at
@@ -2735,6 +3034,7 @@ fn typed_view(
             _ => (format::mtl::RGBA32_SINT, 1u32),
         };
         let texels = effective / 12;
+        meta.buffer = None;
         return shadow_typed_view(place.wrap_id, address, texels * 12, dxgi, mtl_fmt, texels, 16, Some(w));
     }
     let format = format::pixel(pc);
@@ -2746,6 +3046,7 @@ fn typed_view(
         if unordered {
             return Err(2);
         }
+        meta.buffer = None;
         return shadow_typed_view(place.wrap_id, address, width * bytes, dxgi, format, width, bytes, None);
     }
     let key = (place.handle, place.offset, width, format);
@@ -2844,6 +3145,9 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
     match crate::metal::memory::translate(address, size) {
         Some(p) => {
             meta.wrap_id = p.wrap_id;
+            if (p.left as u64) >= size {
+                meta.buffer = Some(BufferWrap { id: p.wrap_id, handle: p.handle, address, bytes: size });
+            }
             meta.null_view = view;
             if (p.left as u64) < size {
                 // Cut short: the slot is made again when the rest arrives.
@@ -3003,6 +3307,58 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
 mod tests {
     use super::*;
 
+    #[test]
+    fn session_watch_separates_span_holes_from_repeated_bytes() {
+        let mut sparse: Vec<_> = (0..64).map(|i| (i * 4096, 64, 0, ())).collect();
+        let spans = plan_spans(&mut sparse);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(span_coverage(&sparse, &spans), (4096, 254016, 0));
+
+        let mut split = [(0, 1048576, 0, ()), (1044480, 8192, 0, ())];
+        let spans = plan_spans(&mut split);
+        assert_eq!(span_coverage(&split, &spans), (1052672, 0, 4096));
+
+        let mut nested = [(0, 4096, 0, ()), (0, 128, 0, ()), (128, 32, 0, ())];
+        let spans = plan_spans(&mut nested);
+        assert_eq!(span_coverage(&nested, &spans), (4096, 0, 0));
+    }
+
+
+    #[test]
+    fn buffer_cache_rejects_stale_wrap_and_distinct_record() {
+        let mut shard = BufferShard::default();
+        let rec = BufferRecord {
+            entry: Entry { gpu: 0x1000, view: 6, metadata: 256 },
+            words: [4, 3, 2, 1],
+            stride_val: 16,
+            null_view: 23,
+            wrap: BufferWrap { id: 91, handle: 77, address: 0x9000, bytes: 256 },
+        };
+        let key = (1u64 << 62) | 71;
+        shard.keep(key, 7, rec);
+        let hit = shard.get(key, 7).expect("same epoch and key");
+        assert_eq!((hit.entry, hit.words, hit.stride_val, hit.null_view), (rec.entry, rec.words, 16, 23));
+        assert_eq!((hit.wrap.id, hit.wrap.handle, hit.wrap.address, hit.wrap.bytes), (91, 77, 0x9000, 256));
+        assert!(shard.get(key + 1, 7).is_none());
+        assert!(shard.get(key, 8).is_none());
+        shard.keep(key + 1, 8, rec);
+        assert!(shard.get(key, 8).is_none());
+        for i in 0..=BUFFER_CACHE_CAP as u64 {
+            shard.keep(i, 8, rec);
+        }
+        assert!(shard.entries.len() <= BUFFER_CACHE_CAP);
+        assert!(shard.get(0, 8).is_none());
+        assert!(shard.get(BUFFER_CACHE_CAP as u64, 8).is_some());
+    }
+
+    #[test]
+    fn buffer_cache_never_uses_releasable_table_or_mip_records() {
+        assert!(!inline_buffer_candidate(7));
+        assert!(inline_buffer_candidate(1 << 30));
+        assert!(inline_buffer_candidate(2 << 30));
+        assert!(!inline_buffer_candidate(3 << 30));
+    }
+
     /// An amortized shard is swept again only after
     /// it grows past where its last sweep left it, still drops dead owners
     /// then, and is still cleared past twice the cap.
@@ -3142,6 +3498,25 @@ mod tests {
         later[13] = 99;
         assert!(copy_if_changed(&later, &mut wide, Some(1)));
         assert_eq!(wide[17], 99);
+    }
+
+    #[test]
+    fn rgb32_shadow_handles_unaligned_input_tail_and_alpha_only_updates() {
+        let src: Vec<u8> = (0..38).collect();
+        let src = &src[1..];
+        let mut dst = [0xff; 52];
+        assert!(copy_if_changed(src, &mut dst[3..], Some(0x3f80_0000)));
+        for (s, d) in src.chunks_exact(12).zip(dst[3..].chunks_exact(16)) {
+            assert_eq!(&d[..12], s);
+            assert_eq!(&d[12..], &0x3f80_0000u32.to_le_bytes());
+        }
+        assert_eq!(dst[..3], [0xff; 3]);
+        assert_eq!(dst[51], 0xff); // Neither incomplete texel is written.
+        assert!(!copy_if_changed(src, &mut dst[3..], Some(0x3f80_0000)));
+        dst[3 + 12] = 1;
+        assert!(copy_if_changed(src, &mut dst[3..], Some(0x3f80_0000)));
+        assert_eq!(dst[3 + 12], 0);
+        assert!(!copy_if_changed(src, &mut dst[3..], Some(0x3f80_0000)));
     }
 
     /// `WINMAC_METAL_SHADOW_REFRESH=spans`: shadows are sorted by address; close ones (overlapping, touching or

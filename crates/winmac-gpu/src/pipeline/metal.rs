@@ -25,6 +25,10 @@ use winmac_shader::emit::root::{Visibility, with_root_signature};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::Shader;
+#[path = "larp_wave_pair.rs"]
+mod larp_wave_pair;
+#[path = "shadow922e_wavepack.rs"]
+mod shadow922e_wavepack;
 use super::host::{GraphicsState, QUADS, RECTANGLES, host_blend};
 use super::layout::{Layout, layout};
 use crate::metal::format::{self, mtl};
@@ -50,6 +54,8 @@ pub(crate) struct MetalPipeline {
     pub(crate) handle: Handle,
     /// A compute program's or a mesh program's thread-group size.
     pub(crate) threads: [u64; 3],
+    /// The verified candidate can be used by this ordinary direct pipeline only.
+    pub(crate) shadow922e_direct: bool,
     /// The depth-stencil state (0: none, for compute).
     pub(crate) depth: Handle,
     pub(crate) raster: Raster,
@@ -290,6 +296,21 @@ impl MetalPipeline {
     /// pixel shaders with the graphics state `g`; `None` (said once per
     /// reason, counted in [`refused`]) when it cannot be made.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<MetalPipeline> {
+        let mut used_replacement = false;
+        let pipeline = Self::new_inner(shaders, g, true, &mut used_replacement);
+        if pipeline.is_none() && used_replacement {
+            tracing::warn!(?shaders, "metal: replacement pipeline rejected; retrying original translation");
+            return Self::new_inner(shaders, g, false, &mut used_replacement);
+        }
+        if used_replacement {
+            tracing::info!(?shaders, "metal: replacement pipeline accepted");
+        }
+        pipeline
+    }
+
+    fn new_inner(
+        shaders: &[Arc<Shader>], g: Option<&GraphicsState>, allow_replacements: bool, used_replacement: &mut bool,
+    ) -> Option<MetalPipeline> {
         let m = crate::metal::metal()?;
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
@@ -328,9 +349,13 @@ impl MetalPipeline {
         // `WINMAC_SHADER_REPLACE`: a named program's stage takes its replacement's
         // code, and the interface it binds through, in the translation's place: the layout, the
         // container below and the list's binds are all made from the stage as it is here.
-        for (s, _) in &mut stages {
-            if let Some(with) = super::replaced(s) {
-                *s = with;
+        if allow_replacements {
+            for (s, _) in &mut stages {
+                if let Some(with) = super::replaced(s) {
+                    tracing::debug!(hash = %s.hash, stage = s.stage, "metal: trying a replacement stage");
+                    *s = with;
+                    *used_replacement = true;
+                }
             }
         }
         let host: Vec<(&winmac_shader::emit::HostShader, Visibility)> =
@@ -352,9 +377,81 @@ impl MetalPipeline {
                 }
             };
             let compute_samplers = vec![stage_samplers(Visibility::All)];
-            dump_compute(&shaders[0].hash, &c, host[0].0);
-            return match m.compute_pipeline(&c) {
+            let hash = &shaders[0].hash;
+            let mut compiled = None;
+            // Only overlay an already accepted stock LARP replacement. Keep
+            // its interface and the exact stock container for local fallback.
+            // Crucially, a failed experiment never falls through to the
+            // game's untranslated walker when native ray tracing is active.
+            if *used_replacement
+                && let Some(overlay) = larp_wave_pair::overlay(hash, &host[0].0.dxil)
+            {
+                let root = layout.root.for_stage(Visibility::All).serialize();
+                let attempt = with_root_signature(overlay, &root).and_then(|dxil| {
+                    let verified = m.compute_larp_wave_pair_v1(&dxil)?;
+                    dump_compute(hash, &dxil, host[0].0);
+                    Ok(verified)
+                });
+                match attempt {
+                    Ok(p) => {
+                        tracing::info!(hash = %hash, handle = format_args!("{:#x}", p.handle), threads = ?p.threads,
+                            "LARP wave-pair v1 PSO accepted (native width=32, 64x1x1)");
+                        compiled = Some(p);
+                    }
+                    Err(reason) => tracing::warn!(hash = %hash, %reason,
+                        "LARP wave-pair rejected before publication; retrying stock LARP"),
+                }
+            }
+            // A separate exact cleanup of the normal 34fb translation.
+            // Bind the stock HostShader and use its root signature for either
+            // PSO; converter rejection does not change stock execution.
+            if !*used_replacement
+                && let Some(variant) = super::temporal_resolve_clean::candidate(&stages[0].0)
+            {
+                let root = layout.root.for_stage(Visibility::All).serialize();
+                let attempt = with_root_signature(variant, &root).and_then(|dxil| {
+                    let pipeline = m.compute_pipeline(&dxil)?;
+                    if pipeline.handle == 0 || pipeline.threads != [8, 4, 1] {
+                        if pipeline.handle != 0 {
+                            m.release(pipeline.handle);
+                        }
+                        return Err("34fb cleanup: unexpected compute geometry".into());
+                    }
+                    dump_compute(hash, &dxil, host[0].0);
+                    Ok(pipeline)
+                });
+                match attempt {
+                    Ok(p) => {
+                        tracing::info!(hash = %hash, handle = format_args!("{:#x}", p.handle), threads = ?p.threads,
+                            "Beta 34fb exact cleanup PSO accepted");
+                        compiled = Some(p);
+                    }
+                    Err(reason) => tracing::warn!(hash = %hash, %reason,
+                        "Beta 34fb exact cleanup PSO not accepted; using stock translation"),
+                }
+            }
+            return match compiled.map(Ok).unwrap_or_else(|| {
+                dump_compute(hash, &c, host[0].0);
+                m.compute_pipeline(&c)
+            }) {
                 Ok(p) => {
+                    let mut shadow922e_direct = false;
+                    if !*used_replacement && p.handle != 0 && p.threads == [8, 16, 1]
+                        && let Some(variant) = shadow922e_wavepack::candidate(&stages[0].0, &host[0].0.dxil)
+                    {
+                        let root = layout.root.for_stage(Visibility::All).serialize();
+                        let result = with_root_signature(variant, &root)
+                            .and_then(|dxil| m.attach_shadow922e_wavepack(p, &dxil));
+                        match result {
+                            Ok(()) => {
+                                shadow922e_direct = true;
+                                tracing::info!(hash = %hash, handle = format_args!("{:#x}", p.handle),
+                                    "Beta 922e candidate attached to stock PSO (not a dispatch)");
+                            }
+                            Err(reason) => tracing::warn!(hash = %hash, %reason,
+                                "Beta 922e candidate not attached; using stock"),
+                        }
+                    }
                     // With the bridge's GPU times: which program a pipeline it names is.
                     if names_handles() {
                         tracing::info!(handle = format_args!("{:#x}", p.handle), ?shaders, threads = ?p.threads, "metal: compute pipeline made");
@@ -364,6 +461,7 @@ impl MetalPipeline {
                     mesh: false,
                     handle: p.handle,
                     threads: p.threads,
+                    shadow922e_direct,
                     depth: 0,
                     raster: Raster::default(),
                     layout,
@@ -442,6 +540,7 @@ impl MetalPipeline {
             mesh: is_mesh,
             handle: pipeline.handle,
             threads: pipeline.threads,
+            shadow922e_direct: false,
             depth,
             raster,
             layout,

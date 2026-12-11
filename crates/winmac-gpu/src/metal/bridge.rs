@@ -17,6 +17,10 @@ use std::ffi::c_void;
 
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 
+#[path = "submit_contract.rs"]
+mod submit_contract;
+pub(crate) use submit_contract::SubmitArgs;
+
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
 pub(crate) const ABI: u64 = 28;
@@ -299,9 +303,14 @@ pub(crate) struct ReleaseArgs {
     pub(crate) handle: u64,
 }
 
+/// Versioned guarded compute call (and required acknowledgement).
+pub(crate) const LARP_WAVE_PAIR_V1: u64 = 0x4c41_5250_0001_0020;
+pub(crate) const SHADOW922E_ATTACH_V1: u64 = 0x3932_3265_0001_0020;
+
 #[repr(C)]
 pub(crate) struct PipelineArgs {
-    /// 0: compute.
+    /// 0: ordinary compute; LARP_WAVE_PAIR_V1: exact guarded Wave32 compute.
+    /// SHADOW922E_ATTACH_V1: handle/threads are inputs identifying a live stock PSO.
     pub(crate) kind: u64,
     pub(crate) dxil: u64,
     pub(crate) len: u64,
@@ -392,16 +401,6 @@ pub(crate) struct DepthArgs {
     pub(crate) write_mask: u64,
     pub(crate) ok: u64,
     pub(crate) handle: u64,
-}
-
-#[repr(C)]
-#[derive(Default)]
-pub(crate) struct SubmitArgs {
-    pub(crate) stream: u64,
-    pub(crate) words: u64,
-    pub(crate) ok: u64,
-    pub(crate) serial: u64,
-    pub(crate) bad: u64,
 }
 
 #[repr(C)]

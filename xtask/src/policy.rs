@@ -172,8 +172,18 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let metal_source = (path.starts_with("tools/metal/")
         || path.starts_with("crates/winmac-metal-proto/tests/metal/"))
         && matches!(ext.as_deref(), Some("m" | "c" | "h" | "metal"));
+    // Authored fixtures: still pass normal text and embedded-data checks.
+    let submit_fixture = matches!(
+        path,
+        "tools/macos/partial-submit-ack.h"
+            | "tools/macos/partial-submit-ledger.h"
+            | "tools/macos/tests/partial-submit-ack.c"
+            | "tools/macos/tests/partial-submit-integration.c"
+            | "tools/macos/tests/partial-submit-ledger.c"
+    );
     let allowed = readme_art
         || metal_source
+        || submit_fixture
         || ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()

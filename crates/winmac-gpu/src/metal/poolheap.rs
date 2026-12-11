@@ -269,6 +269,11 @@ impl Drop for PoolHeap {
 /// Placement heaps alive now and their bytes.
 static HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Live render/depth placement heaps. Their memory is already included in the device total.
+pub(crate) fn live_heap_bytes() -> u64 {
+    HEAPS[1].load(Relaxed)
+}
+
 /// Where a member's texture lies, the bytes laid out for it, and what it
 /// was laid out as: kind, format, width, height, depth, layers, levels and
 /// samples.

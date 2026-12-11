@@ -476,6 +476,8 @@ pub(crate) fn under_wine() -> bool {
 /// The shader cache read files this way on the pipeline workers.
 pub fn read_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
+    #[cfg(windows)]
+    let _shader_read = pipeline::prep_watch::start_file_read();
     let mut file = std::fs::File::open(path)?;
     let mut out = Vec::new();
     let mut chunk = vec![0u8; 1 << 16];

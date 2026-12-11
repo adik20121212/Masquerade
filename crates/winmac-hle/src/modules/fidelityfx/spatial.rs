@@ -79,8 +79,34 @@ struct Jitter { header: Header, index: i32, phases: i32, x: *mut f32, y: *mut f3
 const NAME: &CStr = c"WinMac MetalFX";
 const PROVIDER: u64 = u64::from_le_bytes(*b"VictScal");
 
+fn native_ratio_asked() -> bool {
+    static NATIVE: OnceLock<bool> = OnceLock::new();
+    *NATIVE.get_or_init(|| std::env::var("WINMAC_FIDELITYFX_NATIVE").as_deref() == Ok("1"))
+}
+
+fn ratio_for(quality: u32, native: bool) -> Option<f32> {
+    let ratio = [1.0, 1.5, 1.7, 2.0, 3.0].get(quality as usize).copied()?;
+    Some(if native { 1.0 } else { ratio })
+}
+
 fn ratio(quality: u32) -> Option<f32> {
-    [1.0, 1.5, 1.7, 2.0, 3.0].get(quality as usize).copied()
+    ratio_for(quality, native_ratio_asked())
+}
+
+/// Launch-time diagnosis: distinguish an uncalled provider from rejection at
+/// the query, context creation, or dispatch boundary. Bounded and opt-in.
+fn trace_boundary(stage: &'static str, kind: Option<u64>) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    static QUERY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static CREATE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static DISPATCH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if !*ON.get_or_init(|| std::env::var("WINMAC_FIDELITYFX_TRACE").as_deref() == Ok("1")) {
+        return;
+    }
+    let count = match stage { "query" => &QUERY, "create" => &CREATE, _ => &DISPATCH };
+    if count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+        tracing::info!(stage, ?kind, native_ratio = native_ratio_asked(), "FidelityFX provider called");
+    }
 }
 
 fn halton(mut index: i32, base: i32) -> f32 {
@@ -113,6 +139,8 @@ fn jitter_offset(index: i32, phases: i32, m: UpscaleMode) -> (f32, f32) {
 }
 
 extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, memory: *const c_void) -> u32 {
+    // SAFETY: a non-null descriptor supplied to this ABI has a header.
+    trace_boundary("create", unsafe { desc.as_ref().map(|h| h.kind) });
     if context.is_null() || desc.is_null() || !memory.is_null() { return PARAMETER; }
     // SAFETY: The caller supplies a writable context slot and a typed descriptor.
     unsafe {
@@ -151,6 +179,8 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
 extern "C" fn ffxConfigure(_: *mut *mut c_void, _: *mut Header) -> u32 { UNKNOWN_TYPE }
 
 extern "C" fn ffxQuery(_: *mut *mut c_void, desc: *mut Header) -> u32 {
+    // SAFETY: a non-null descriptor supplied to this ABI has a header.
+    trace_boundary("query", unsafe { desc.as_ref().map(|h| h.kind) });
     if desc.is_null() { return PARAMETER; }
     // SAFETY: Each descriptor type defines its layout and writable output slots.
     unsafe {
@@ -243,6 +273,8 @@ fn normalize_camera(
 }
 
 extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    // SAFETY: a non-null descriptor supplied to this ABI has a header.
+    trace_boundary("dispatch", unsafe { desc.as_ref().map(|h| h.kind) });
     if context.is_null() || desc.is_null() { return PARAMETER; }
     // SAFETY: The application passes an active context and a dispatch descriptor.
     unsafe {
@@ -314,6 +346,16 @@ pub(super) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_ratio_is_opt_in_and_preserves_unknown_quality_rejection() {
+        for quality in 0..5 {
+            assert_eq!(super::ratio_for(quality, true), Some(1.0));
+        }
+        assert_eq!(super::ratio_for(1, false), Some(1.5));
+        assert_eq!(super::ratio_for(4, false), Some(3.0));
+        assert_eq!(super::ratio_for(5, true), None);
+    }
+
     use super::{UpscaleMode, jitter_offset, jitter_phases, mode_for, normalize_camera, selected_for};
 
     #[test]

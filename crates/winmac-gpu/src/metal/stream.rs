@@ -9,6 +9,10 @@
 //! addresses are written into the commands when the stream is sealed, so
 //! the area may grow while recording.
 
+// Reserved upper bits of K_DISPATCH. No operand or size changes. An old
+// bridge ignores them and cannot acknowledge the new PSO attach version.
+const SHADOW922E_DIRECT_V1: u64 = 0x3932_0001;
+
 /// Command kinds; tools/macos/metal-bridge.sh has the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]
@@ -85,6 +89,117 @@ pub(crate) enum Kind {
     /// `WINMAC_DRAIN_BEFORE`: the command buffer is committed here; with 1, the encoding thread
     /// waits until the GPU has run it ([`Stream::drain`]).
     Drain = 42,
+}
+
+/// Allocation facts from the retained base texture, not from a handle comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClearLoadTexture {
+    pub(crate) resource_id: u64,
+    pub(crate) extent: [u64; 2],
+}
+
+/// Word offsets relative to one translated segment. This is not permission to
+/// skip commands: the native decoder still needs to prove profiling and
+/// cross-queue constraints, then revalidate the words it actually received.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClearLoadSeam {
+    pub(crate) first_pass: usize,
+    pub(crate) first_end: usize,
+    pub(crate) second_pass: usize,
+    pub(crate) second_end: usize,
+    pub(crate) resource_id: u64,
+    pub(crate) extent: [u64; 2],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClearLoadCensus {
+    pub(crate) same_color_store_load: usize,
+    pub(crate) attachment_only: usize,
+    pub(crate) first: Option<ClearLoadSeam>,
+}
+
+/// Certify packet facts for the narrow clear-only, same-attachment Load/Store
+/// seam. The first encoder must do nothing except clear; the second must
+/// contain no state or work either. Descriptor/PSO footprints are not encoded
+/// authoritatively, so even a direct draw cannot be admitted here.
+pub(crate) fn certify_clear_load_seams(
+    words: &[u64],
+    texture: impl Fn(u64) -> Option<ClearLoadTexture>,
+) -> Option<ClearLoadCensus> {
+    let mut at = 0;
+    let mut pass = None;
+    let mut previous_end = None;
+    let mut out = ClearLoadCensus::default();
+    while at < words.len() {
+        let h = words[at];
+        let k = h & 0xffff;
+        let size = (h >> 16 & 0xffff) as usize;
+        let extension = h >> 32;
+        let known_extension = extension == 0
+            || (k == Kind::Dispatch as u64 && size == 12 && extension == SHADOW922E_DIRECT_V1);
+        if size == 0 || !known_extension || !(1..=35).contains(&k) && k != Kind::Drain as u64 {
+            return None;
+        }
+        let next = at.checked_add(size)?;
+        let o = words.get(at + 1..next)?;
+        if k == Kind::Pass as u64 {
+            if o.len() != 52 || pass.replace(at).is_some() {
+                return None;
+            }
+        } else if k == Kind::EndPass as u64 {
+            if !o.is_empty() {
+                return None;
+            }
+            let b = pass.take()?;
+            if let Some((a, ae)) = previous_end
+                && ae + 1 == b
+            {
+                let first = &words[a + 1..a + 53];
+                let second = &words[b + 1..b + 53];
+                // Exact K_PASS: color slot 0, no other color/depth/stencil
+                // descriptors, same base mip/slice, extent, samples, layers.
+                if first[0] != 0
+                    && first[..2] == second[..2]
+                    && first[2] >> 8 == 0 // Store, with no spare action bits.
+                    && first[2] <= 2
+                    && second[2] == 0 // Load, Store.
+                    && first[5..48].iter().chain(&second[5..48]).all(|&w| w == 0)
+                    && first[48..52] == second[48..52]
+                {
+                    out.same_color_store_load += 1;
+                    if ae == a + 53
+                        && at == b + 53
+                        && first[1] == 0
+                        && first[2] == 1 // Clear, Store.
+                        && second[3..5] == [0; 2]
+                        && first[50..52] == [1, 1]
+                        // Only exactly representable normalized clear colors.
+                        && [first[3] as u32, (first[3] >> 32) as u32, first[4] as u32, (first[4] >> 32) as u32]
+                            .iter().all(|&channel| matches!(channel, 0 | 0x3f80_0000))
+                        && let Some(t) = texture(first[0])
+                        && t.resource_id != 0
+                        && t.extent == [first[48], first[49]]
+                        && t.extent.iter().all(|&n| n != 0)
+                    {
+                        out.attachment_only += 1;
+                        out.first.get_or_insert(ClearLoadSeam {
+                            first_pass: a, first_end: ae, second_pass: b, second_end: at,
+                            resource_id: t.resource_id, extent: t.extent,
+                        });
+                    }
+                }
+            }
+            previous_end = Some((b, at));
+        }
+        at = next;
+    }
+    pass.is_none().then_some(out)
+}
+
+/// Opt-in Rust-only certification; no native commands are changed.
+pub(crate) fn clear_load_census_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WINMAC_METAL_CLEAR_LOAD_CERTIFY").as_deref() == Ok("1"))
 }
 
 /// The pass of [`Stream::rt_decode`].
@@ -325,6 +440,21 @@ impl Stream {
         self.push(Kind::RtDecode, &[pass as u64, source.0, source.1, out.0, out.1, u64::from(count), u64::from(argument), u64::from(most), unmapped]);
     }
 
+    /// Marks this exact index decode's layer-owned output and sized guest input. Only the
+    /// RT recorder, which creates a fresh output not mapped into guest memory, calls this.
+    /// Older bridges ignore the high header word; the command, arguments and fixups are unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rt_decode_scoped_indices(
+        &mut self, source: (Handle, u64), out: (Handle, u64), count: u32, swap: u32, most: u32,
+        unmapped: Handle, source_len: u64,
+    ) {
+        let at = self.words.len();
+        self.rt_decode(RtPass::Indices, source, out, count, swap, most, unmapped);
+        if (12..=0x00ff_ffff).contains(&source_len) {
+            self.words[at] |= (0xd900_0000 | source_len) << 32;
+        }
+    }
+
     /// Copies Metal structure `from` into `to`: a clone (`to` of `from`'s size or more), or compacted
     /// (`to` of the compacted size [`Stream::rt_size`] gave, or more).
     pub(crate) fn rt_copy(&mut self, to: Handle, from: Handle, compact: bool) {
@@ -386,6 +516,30 @@ impl Stream {
     /// A compute dispatch of `pipeline` (its thread-group size `threads`)
     /// with the heaps bound at buffers 0 and 1 and `arguments` at 2.
     pub(crate) fn dispatch(
+        &mut self,
+        pipeline: Handle,
+        threads: [u64; 3],
+        heaps: (Handle, Handle),
+        arguments: &[u8],
+        groups: [u32; 3],
+    ) {
+        self.dispatch_packet(pipeline, threads, heaps, arguments, groups);
+    }
+
+    /// Authorized exclusively by the normal list path after exact PSO attachment.
+    pub(crate) fn dispatch_shadow922e_direct(
+        &mut self,
+        pipeline: Handle,
+        threads: [u64; 3],
+        heaps: (Handle, Handle),
+        arguments: &[u8],
+        groups: [u32; 3],
+    ) {
+        self.dispatch_packet(pipeline, threads, heaps, arguments, groups);
+        self.words[self.last_op - 1] |= SHADOW922E_DIRECT_V1 << 32;
+    }
+
+    fn dispatch_packet(
         &mut self,
         pipeline: Handle,
         threads: [u64; 3],
@@ -947,6 +1101,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shadow922e_tag_is_explicit_and_preserves_packet_operands() {
+        let mut stock = Stream::default();
+        let mut tagged = Stream::default();
+        let args = [6; 24];
+        let groups = [32, 18, 2];
+        let threads = [8, 16, 1];
+        stock.dispatch(100, threads, (3, 4), &args, groups);
+        tagged.dispatch_shadow922e_direct(100, threads, (3, 4), &args, groups);
+        let normal = stock.words();
+        let authorized = tagged.words();
+        assert_eq!(normal.len(), 12);
+        assert_eq!(normal[0], Kind::Dispatch as u64 | 12 << 16);
+        assert_eq!(authorized[0], normal[0] | SHADOW922E_DIRECT_V1 << 32);
+        assert_eq!(&authorized[1..], &normal[1..]);
+        assert_eq!(&authorized[6..9], &[32, 18, 2]);
+        assert_eq!(&authorized[9..12], &threads);
+        for packet in [normal, authorized] {
+            assert!(certify_clear_load_seams(packet, |_| None).is_some());
+        }
+        for bad in [authorized[0] ^ (1 << 32), authorized[0] ^ 2, authorized[0] ^ (1 << 16)] {
+            let mut malformed = authorized.to_vec();
+            malformed[0] = bad;
+            assert!(certify_clear_load_seams(&malformed, |_| None).is_none());
+        }
+        tagged.dispatch(100, threads, (3, 4), &args, groups);
+        assert_eq!(tagged.words()[12] >> 32, 0, "no sticky authorization on next stock packet");
+    }
+
+    #[test]
     fn title_addresses_resolve_again_at_submission() {
         let mut s = Stream::default();
         s.copy((7, 0x10), (8, 0x20), 32);
@@ -1049,6 +1232,26 @@ mod tests {
         assert_eq!(w[49], 32 | 10 << 16);
         assert_eq!(&w[50..59], &[1, 7, 48, 60, 256, 100, 8, 0, 77]);
         assert_eq!(s.fixups[1].fix, Fix::Place { handle: 51, offset: 52 }, "the pass's source");
+    }
+
+    #[test]
+    fn rt_scoped_index_packet_keeps_old_words_and_resolves_exact_input() {
+        let mut s = Stream::default();
+        s.rt_decode_scoped_indices((7, 48), (60, 256), 101, 1, 500, 77, 0x536);
+        s.fix_place(1, 2, 0x6000, 0x536);
+        assert_eq!(s.words()[0], (0xd900_0536u64 << 32) | (10 << 16) | 32);
+        assert_eq!(&s.words()[1..], &[0, 7, 48, 60, 256, 101, 1, 500, 77]);
+        let (moved, _) = s.resolved(|va, len, root| {
+            assert_eq!((va, len, root), (0x6000, 0x536, false));
+            (11, 96, 0, 0, None)
+        }).unwrap();
+        assert_eq!(moved[0], s.words()[0]);
+        assert_eq!(&moved[1..], &[0, 11, 96, 60, 256, 101, 1, 500, 77]);
+        for len in [0, 11, 0x0100_0000, u64::MAX] {
+            let mut s = Stream::default();
+            s.rt_decode_scoped_indices((7, 48), (60, 256), 101, 1, 500, 77, len);
+            assert_eq!(s.words()[0], (10 << 16) | 32);
+        }
     }
 }
 

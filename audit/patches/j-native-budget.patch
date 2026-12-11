@@ -1,0 +1,645 @@
+--- a/tools/macos/metal-bridge.sh
++++ b/tools/macos/metal-bridge.sh
+@@ -2840,6 +2840,241 @@
+ }
+ 
+ // `pipes_left` and `pipes_done`: the PE side's pipeline queue, for the counter's shader rows.
++// Staged-only Series X submit budget. All recorder mutation except per-CB completion and
++// logging happens under the existing submit_lock. No new commit, wait, fence, or split.
++// IDs refer to physical CBs in measured submits; separately committed scaler, compositor
++// and display/FG buffers are out of scope. Between-buffer time is NOT a GPU idle metric.
++enum wm3_tag {
++    W_DRAW=1u<<0, W_IDRAW=1u<<1, W_KERNEL=1u<<2, W_IKERNEL=1u<<3,
++    W_VIEW=1u<<4, W_DECODE=1u<<5, W_POSITION=1u<<6, W_CLAMP=1u<<7,
++    W_EXPAND=1u<<8, W_CLEAR=1u<<9, W_PACK=1u<<10, W_EXPOSURE=1u<<11,
++    W_DEPTH=1u<<12, W_SNAPSHOT=1u<<13, W_D16=1u<<14,
++    W_TRANSFER=1u<<15, W_AMBIENT=1u<<16, W_UPSCALE=1u<<17, W_AS=1u<<18
++};
++enum { WM3_RENDER, WM3_COMPUTE, WM3_BLIT, WM3_ACCEL, WM3_CAP=2048 };
++struct wm3_rec { uint32_t kind, tags, width, height; };
++static NSString *wm3_category(uint32_t t) {
++    const unsigned guest = W_DRAW|W_IDRAW|W_KERNEL|W_IKERNEL;
++    const unsigned bridge = W_VIEW|W_DECODE|W_POSITION|W_CLAMP|W_EXPAND|W_CLEAR|W_PACK|W_EXPOSURE|W_DEPTH;
++    if (!t) return @"unknown";
++    if (!(t & ~guest)) return @"guest";
++    if (!(t & ~bridge)) return @"bridge";
++    if (t==W_D16) return @"depth0";
++    if (t==W_SNAPSHOT) return @"fg";
++    // Spatial fallback never counts as MetalFX Temporal.
++    return (t & (t-1)) ? @"mixed":@"unknown";
++}
++static NSString *wm3_label(const struct wm3_rec *r) {
++    static NSString *const labels[] = {@"draw",@"indirect_draw",@"compute",@"indirect_compute",
++        @"view",@"decode",@"positions",@"clamp",@"rect_expand",@"clear_uav",@"pack",
++        @"exposure",@"depth_nonzero",@"fg_snapshot",@"depth0",@"transfer",@"ambient",@"upscale",@"as"};
++    if (!r->tags) return r->kind==WM3_RENDER ? @"no_draw_encoded":@"unclassified";
++    NSMutableArray *a = [NSMutableArray array];
++    for (unsigned i=0;i<sizeof(labels)/sizeof(*labels);i++) if (r->tags & (1u<<i)) [a addObject:labels[i]];
++    return [a componentsJoinedByString:@"+"];
++}
++static uint64_t wm3_ns(uint64_t ticks) {
++    mach_timebase_info_data_t info;
++    mach_timebase_info(&info);
++    return (uint64_t)((__uint128_t)ticks * info.numer / info.denom);
++}
++static NSArray *wm3_anchor(void) {
++    MTLTimestamp cpu=0, gpu=0;
++    uint64_t before=mach_absolute_time();
++    [device sampleTimestamps:&cpu gpuTimestamp:&gpu];
++    uint64_t after=mach_absolute_time(), stamp=cpu;
++    if (cpu>=before && cpu<=after) stamp=wm3_ns(cpu);
++    if (!gpu || gpu==MTLCounterErrorValue || stamp<wm3_ns(before) || stamp>wm3_ns(after)) return nil;
++    return @[@(gpu),@(stamp)];
++}
++@interface WM3CB : NSObject {
++@public
++    id<MTLCounterSampleBuffer> sb;
++    struct wm3_rec recs[WM3_CAP/2];
++    unsigned count, slots;
++    BOOL invalid, complete;
++    uint64_t identity, commit, start, end;
++    NSString *phase;
++    NSData *samples;
++}
++@end
++@implementation WM3CB
++@end
++@interface WM3Interval : NSObject {
++@public
++    NSArray *first;
++    NSMutableArray<WM3CB *> *cbs;
++    dispatch_group_t group;
++    uint64_t frame, before_ns;
++    BOOL invalid;
++}
++@end
++@implementation WM3Interval
++@end
++static id<MTLCounterSet> wm3_set;
++static WM3Interval *wm3_active;
++static dispatch_queue_t wm3_output;
++static unsigned wm3_scaled;
++static _Atomic int wm3_lost;
++static uint64_t wm3_next_id;
++static void wm3_log(NSDictionary *d) {
++    NSData *json=[NSJSONSerialization dataWithJSONObject:d options:0 error:NULL];
++    if (json) fprintf(stderr,"wm3_json %.*s\n",(int)json.length,(const char *)json.bytes);
++}
++static WM3CB *wm3_begin(void) {
++    if (!wm3_active || wm3_active->invalid) return nil;
++    if (wm3_active->cbs.count>=64) { wm3_active->invalid=YES; return nil; }
++    WM3CB *cb=[WM3CB new];
++    MTLCounterSampleBufferDescriptor *sd=[MTLCounterSampleBufferDescriptor new];
++    sd.counterSet=wm3_set; sd.storageMode=MTLStorageModeShared; sd.sampleCount=WM3_CAP;
++    cb->sb=[device newCounterSampleBufferWithDescriptor:sd error:NULL];
++    if (!cb->sb) { wm3_active->invalid=YES; return nil; }
++    return cb;
++}
++static void wm3_attach(WM3CB *cb, unsigned kind, id desc) {
++    unsigned n=kind==WM3_RENDER ? 4:2;
++    if (cb->invalid || !desc || cb->slots+n>WM3_CAP) { cb->invalid=YES; return; }
++    struct wm3_rec *r=&cb->recs[cb->count++];
++    r->kind=kind;
++    unsigned i=cb->slots; cb->slots+=n;
++    if (kind==WM3_RENDER) {
++        MTLRenderPassDescriptor *p=desc;
++        MTLRenderPassSampleBufferAttachmentDescriptor *a=p.sampleBufferAttachments[0];
++        if (!a || a.sampleBuffer) { cb->invalid=YES; return; }
++        a.sampleBuffer=cb->sb;
++        a.startOfVertexSampleIndex=i; a.endOfVertexSampleIndex=i+1;
++        a.startOfFragmentSampleIndex=i+2; a.endOfFragmentSampleIndex=i+3;
++        r->width=(uint32_t)p.renderTargetWidth; r->height=(uint32_t)p.renderTargetHeight;
++    } else {
++        // All three non-render descriptor classes provide the same stage indices.
++        id a;
++        if (kind==WM3_COMPUTE) a=((MTLComputePassDescriptor *)desc).sampleBufferAttachments[0];
++        else if (kind==WM3_BLIT) a=((MTLBlitPassDescriptor *)desc).sampleBufferAttachments[0];
++        else a=((MTLAccelerationStructurePassDescriptor *)desc).sampleBufferAttachments[0];
++        if (!a || [a sampleBuffer]) { cb->invalid=YES; return; }
++        [a setSampleBuffer:cb->sb]; [a setStartOfEncoderSampleIndex:i]; [a setEndOfEncoderSampleIndex:i+1];
++    }
++}
++static inline void wm3_mark(WM3CB *cb, unsigned tag) {
++    if (!cb) return;
++    if (!cb->count) { cb->invalid=YES; return; }
++    cb->recs[cb->count-1].tags|=tag;
++}
++static void wm3_seal(WM3CB *cb, id<MTLCommandBuffer> commands, NSString *phase) {
++    if (!cb) return;
++    if (!commands) { wm3_active->invalid=YES; return; }
++    cb->identity=++wm3_next_id; cb->phase=phase;
++    [wm3_active->cbs addObject:cb];
++    dispatch_group_t group=wm3_active->group;
++    dispatch_group_enter(group);
++    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) { @autoreleasepool {
++        if (done.status==MTLCommandBufferStatusCompleted && !done.error &&
++            done.GPUStartTime>0 && done.GPUEndTime>done.GPUStartTime && isfinite(done.GPUEndTime)) {
++            cb->start=llround(done.GPUStartTime*1e9); cb->end=llround(done.GPUEndTime*1e9);
++            if (cb->slots) cb->samples=[cb->sb resolveCounterRange:NSMakeRange(0,cb->slots)];
++            cb->complete=cb->samples.length==cb->slots*sizeof(MTLCounterResultTimestamp);
++        }
++        dispatch_group_leave(group);
++    }}];
++    cb->commit=wm3_ns(mach_absolute_time());
++}
++static NSArray *wm3_ranges(WM3CB *cb) {
++    if (cb->invalid || !cb->complete) return nil;
++    const MTLCounterResultTimestamp *s=cb->samples.bytes;
++    NSMutableArray *out=[NSMutableArray array];
++    static NSString *const names[]={@"render",@"compute",@"blit",@"accel"};
++    unsigned at=0;
++    for (unsigned i=0;i<cb->count;i++) {
++        struct wm3_rec *r=&cb->recs[i];
++        NSMutableArray *pairs=[NSMutableArray array];
++        for (unsigned j=0;j<(r->kind==WM3_RENDER ? 2u:1u);j++) {
++            if (at+2>cb->slots) return nil;
++            uint64_t a=s[at++].timestamp, b=s[at++].timestamp;
++            if (!a || b<=a || b==MTLCounterErrorValue) return nil;
++            [pairs addObject:@[@(a),@(b)]];
++        }
++        [out addObject:@{@"kind":names[r->kind], @"category":wm3_category(r->tags),
++            @"label":wm3_label(r), @"width":@(r->width), @"height":@(r->height), @"ranges":pairs}];
++    }
++    return at==cb->slots ? out:nil;
++}
++static void wm3_finish(WM3Interval *f, uint64_t to, uint64_t measured) {
++    // Publish the roster independently of callback arrival: a missing pre callback
++    // must be visible as an incomplete sample, even if a later CB completed.
++    dispatch_async(wm3_output, ^{ @autoreleasepool {
++        NSMutableArray *expected=[NSMutableArray array];
++        for (WM3CB *cb in f->cbs) [expected addObject:@(cb->identity)];
++        wm3_log(@{@"interval":@(to),@"previous":@(f->frame),@"expected_cbs":expected,
++            @"scope":@"submit_only_excluding_separate_scaler_fg_present_display_CBs",
++            @"preceding_present_ns":@(f->before_ns), @"measured_present_ns":@(measured)});
++    }});
++    dispatch_group_notify(f->group,wm3_output,^{ @autoreleasepool {
++        NSArray *last=wm3_anchor();
++        NSArray *anchors= f->first && last ? @[f->first,last] : @[];
++        for (WM3CB *cb in f->cbs) {
++            NSArray *rows= !f->invalid && anchors.count ? wm3_ranges(cb):nil;
++            BOOL final=cb==f->cbs.lastObject;
++            if (final && ![cb->phase isEqualToString:@"submit"]) rows=nil;
++            wm3_log(@{@"interval":@(to),@"cb":@(cb->identity),@"phase":final ? @"final":cb->phase,
++                @"anchors":anchors,@"status":rows ? @"ok":@"error",@"commit_ns":@(cb->commit),
++                @"gpu_start_ns":@(cb->start),@"gpu_end_ns":@(cb->end),@"encoders":rows ?: @[]});
++        }
++    }});
++}
++static void wm3_present(uint64_t frame, BOOL ready, NSUInteger width, NSUInteger height) {
++    static int on=-1;
++    static unsigned warm, taken;
++    static uint64_t previous, previous_at, post_frame, selected_ns, preceding_ns;
++    static NSUInteger prevW,prevH;
++    if (on<0) {
++        const char *v=getenv("WINMAC_BETA_3D_BUDGET");
++        on=v && !strcmp(v,"1");
++        if (!on) return;
++        if (getenv("WINMAC_METAL_GPU_TIMES") || getenv("WINMAC_COMPUTE_TARGET_SPLIT") ||
++            getenv("WINMAC_METAL_TIMELINE") || getenv("WINMAC_METAL_ERROR_ENCODERS") ||
++            roster_on() || temporal_pso_on() || fence_probe_mode()) {
++            fprintf(stderr,"wm3 unavailable: conflicting diagnostic\n"); on=0; return;
++        }
++        if ([device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary])
++            for (id<MTLCounterSet> cs in device.counterSets)
++                if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) wm3_set=cs;
++        if (!wm3_set) { fprintf(stderr,"wm3 unavailable: timestamps\n"); on=0; return; }
++        wm3_output=dispatch_queue_create("wm3.budget",DISPATCH_QUEUE_SERIAL);
++        fprintf(stderr,"wm3 armed: 6 submit-only intervals, expected stride 12 after 120 warm title presents\n");
++    }
++    if (!on) return;
++    if (taken==6 && !wm3_active && !post_frame) return;
++    uint64_t at=wm3_ns(mach_absolute_time());
++    uint64_t elapsed=at>=previous_at ? at-previous_at:0;
++    previous_at=at;
++    int lost=atomic_exchange(&wm3_lost,0);
++    BOOL valid=ready && !lost && wm3_scaled==1 && frame==previous+1 && width && height && width==prevW && height==prevH;
++    prevW=width; prevH=height;
++    wm3_scaled=0;
++    previous=frame;
++    warm=valid ? warm+1:0;
++    if (post_frame) {
++        uint64_t sample=post_frame, sel=selected_ns, prev=preceding_ns;
++        dispatch_async(wm3_output,^{
++            fprintf(stderr,"wm3_pacing interval=%llu prior_ns=%llu selected_ns=%llu following_ns=%llu following_valid=%d\n",
++                    sample,prev,sel,elapsed,(int)valid);
++        });
++        post_frame=0;
++    }
++    if (wm3_active) {
++        if (!valid) wm3_active->invalid=YES;
++        post_frame=frame; selected_ns=elapsed; preceding_ns=wm3_active->before_ns;
++        wm3_finish(wm3_active,frame,elapsed);
++        wm3_active=nil;
++    }
++    if (taken==6 || warm<120 || (warm-120)%12) return;
++    taken++;
++    WM3Interval *f=[WM3Interval new];
++    f->frame=frame; f->before_ns=elapsed; f->first=wm3_anchor(); f->group=dispatch_group_create();
++    f->cbs=[NSMutableArray array]; f->invalid=!f->first;
++    wm3_active=f;
++}
++
+ struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns, pipes_left, pipes_done; };
+ static NTSTATUS present(void *p)
+ {
+@@ -2850,7 +3085,7 @@
+     atomic_store_explicit(&hud_pipes_left, a->pipes_left, memory_order_relaxed);
+     atomic_store_explicit(&hud_pipes_done, a->pipes_done, memory_order_relaxed);
+     @autoreleasepool {
+-        if (!layer) return 0;
++        if (!layer) { atomic_store(&wm3_lost,1); return 0; }
+         u64 start = now_ns();
+         // Also orders an async pair before a resize, menu or sync fallback.
+         ap_drain();
+@@ -2880,6 +3115,7 @@
+         if (!async && !drawable) {
+             drawable_interp = nil;
+             a->cpu_ns = now_ns() - start;
++            atomic_store(&wm3_lost,1);
+             return 0;
+         }
+         id<MTLTexture> target = async ? ap_real : drawable.texture;
+@@ -3288,6 +3524,7 @@
+             ap_direct_set_source = nil;
+         }
+         if (lv_frame) cap_present(lv_next - 1);
++        wm3_present(a->frame, pipeline && a->texture && !a->pipes_left && async && fg_paced_real, target.width, target.height);
+         pthread_mutex_unlock(&submit_lock);
+         a->width = target.width;
+         a->height = target.height;
+@@ -6159,6 +6396,7 @@
+         }
+ #define ENC_LABEL(e, letter) if (enc_notes) { (e).label = [NSString stringWithFormat:@"%c%llu k%llu", letter, at, kind]; }
+ #define ENC_NOTED(e, letter) if (enc_notes) { ENC_LABEL(e, letter) enc_note = [NSMutableString new]; enc_notes[(e).label] = enc_note; }
++        WM3CB *wm3=wm3_active ? wm3_begin():nil;
+         id<MTLCounterSampleBuffer> gt_sb = nil;
+         struct gt_rec gt_rec[GT_MAX];
+         int gt_n = 0;
+@@ -6318,6 +6556,14 @@
+             [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
+ #define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
+         if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; atomic_fetch_add(&enc_compute, 1); \
++            if (wm3) { \
++                MTLComputePassDescriptor *pd3=[MTLComputePassDescriptor computePassDescriptor]; \
++                pd3.dispatchType=(serial_compute == 1 && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent; \
++                wm3_attach(wm3,WM3_COMPUTE,pd3); \
++                compute=[commands computeCommandEncoderWithDescriptor:pd3]; \
++                if (!compute) wm3->invalid=YES; \
++                gt_cur=NULL; \
++            } else \
+             if (gt_sb && gt_n < GT_MAX) { \
+                 MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
+                 cpd.dispatchType = (serial_compute == 1 && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent; \
+@@ -6359,6 +6605,12 @@
+         } while (0)
+ #define BLIT if (!blit) { END_COMPUTE END_RENDER \
+             if (probe_mode) { probe_blit_first = at; probe_blit_sample = -1; } \
++            if (wm3) { \
++                MTLBlitPassDescriptor *pd3=[MTLBlitPassDescriptor blitPassDescriptor]; \
++                wm3_attach(wm3,WM3_BLIT,pd3); \
++                blit=[commands blitCommandEncoderWithDescriptor:pd3]; \
++                if (!blit) wm3->invalid=YES; \
++            } else \
+             if (probe_mode && gt_sb && gt_n < GT_MAX && kind == K_SYNC_DEPTH) { \
+                 MTLBlitPassDescriptor *bp = [MTLBlitPassDescriptor blitPassDescriptor]; \
+                 bp.sampleBufferAttachments[0].sampleBuffer = gt_sb; \
+@@ -6384,6 +6636,14 @@
+             else if (gt_cur->last_pipe != (tag)) gt_cur->pipes++; \
+             gt_cur->last_pipe = (tag); }
+ #define ACCEL if (!accel) { END_COMPUTE END_BLIT END_RENDER \
++            if (wm3) { \
++                MTLAccelerationStructurePassDescriptor *pd3=[MTLAccelerationStructurePassDescriptor accelerationStructurePassDescriptor]; \
++                wm3_attach(wm3,WM3_ACCEL,pd3); \
++                accel=[commands accelerationStructureCommandEncoderWithDescriptor:pd3]; \
++                if (!accel) wm3->invalid=YES; \
++                wm3_mark(wm3,W_AS); \
++                gt_cur=NULL; \
++            } else \
+             if (gt_sb && gt_n < GT_MAX) { \
+                 MTLAccelerationStructurePassDescriptor *apd = [MTLAccelerationStructurePassDescriptor accelerationStructurePassDescriptor]; \
+                 apd.sampleBufferAttachments[0].sampleBuffer = gt_sb; \
+@@ -6425,8 +6685,10 @@
+                     atomic_fetch_add(gpu_word, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9)); \
+             }]; \
+             atomic_fetch_add(&cb_inflight, 1); atomic_store(&cb_last_commit_ns, now_ns()); \
++            if (wm3) wm3_seal(wm3,_pre_cb,kind==K_DRAIN ? @"drain":@"pre_mfx"); \
+             [_pre_cb commit]; \
+             commands = [queue commandBufferWithUnretainedReferences]; \
++            if (wm3) wm3=wm3_begin(); \
+             probe_blit_sample = -1; probe_arm = 0; probe_producer = '-'; \
+         } while (0)
+         // Indirect commands + TLAB arguments: pre-size pooled scratch and TLAB
+@@ -6653,6 +6915,7 @@
+                                 [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                                 compute_dirty = 0;
+                             }
++                            wm3_mark(wm3,W_CLAMP);
+                             dispatch_clamp_batch(compute, scratch, jobs_off, ji);
+                             atomic_fetch_add(&ind_clamp_batches, 1);
+                             // End and restart the compute encoder so the indirect command
+@@ -6704,6 +6967,7 @@
+                         [compute setBytes:(const void *)(uintptr_t)o[11] length:o[12] atIndex:2];
+                         cur_ctlab = 0;
+                     }
++                    wm3_mark(wm3,W_IKERNEL);
+                     if (direct)
+                         [compute dispatchThreadgroupsWithIndirectBuffer:OBJ(o[1]) indirectBufferOffset:o[2]
+                                                  threadsPerThreadgroup:MTLSizeMake(o[13], o[14], o[15])];
+@@ -6728,6 +6992,7 @@
+                         .index_buffer = o[0] == 5 ? o[12] : 0,
+                     };
+                     [render setObjectBytes:&info length:sizeof(info) atIndex:5];
++                    wm3_mark(wm3,W_IDRAW);
+                     [render setMeshBytes:&info length:sizeof(info) atIndex:5];
+                     for (u64 r = 0; r < records; r++) {
+                         u64 rec = off + 32 * r;
+@@ -6738,6 +7003,7 @@
+                     }
+                     break;
+                 }
++                wm3_mark(wm3,W_IDRAW);
+                 for (u64 r = 0; r < records; r++) {
+                     u64 rec = off + 20 * r;
+                     if (o[0] == 0 || (o[0] == 1 && rect_expanded_next))
+@@ -6846,6 +7112,7 @@
+                     [compute setBytes:(const void *)(uintptr_t)o[3] length:o[4] atIndex:2];
+                     cur_ctlab = 0;
+                 }
++                wm3_mark(wm3,W_KERNEL);
+                 [compute dispatchThreadgroups:MTLSizeMake(o[5], o[6], o[7])
+                         threadsPerThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
+                 if (pin_shadow922e_cb) {
+@@ -6919,6 +7186,7 @@
+                 [compute setTexture:src_view atIndex:0];
+                 [compute setTexture:dst_tex atIndex:1];
+                 [compute setBytes:sizes length:sizeof(sizes) atIndex:0];
++                wm3_mark(wm3,W_UPSCALE);
+                 [compute dispatchThreadgroups:MTLSizeMake((sizes[2]+7)/8, (sizes[3]+7)/8, 1)
+                         threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                 [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+@@ -7093,6 +7361,7 @@
+                                             RESET_COMPUTE_CACHE();
+                                             [compute setTexture:exp_tex atIndex:0];
+                                             [compute setTexture:exp_r16 atIndex:1];
++                                            wm3_mark(wm3,W_EXPOSURE);
+                                             [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                                             compute_dirty = 1;
+                                         }
+@@ -7141,6 +7410,7 @@
+                             }];
+                             atomic_fetch_add(&cb_inflight, 1);
+                             [mfx_cb commit];
++                            if (wm3_set) wm3_scaled += (in_w==1920 && in_h==1080 && out_w==1920 && out_h==1080 && !dyn_res && !reset && !just_created) ? 1:2;
+                             // Copy / sharpen / RGB9E5-pack MetalFX output into the title's destination texture.
+                             id<MTLComputePipelineState> fp = mfx_finish_for_output(out_tex, dst_rgb9e5, use_sharp);
+                             if (fp) {
+@@ -7151,6 +7421,7 @@
+                                 [compute setTexture:out_tex atIndex:0];
+                                 [compute setTexture:dst_tex atIndex:1];
+                                 [compute setBytes:&fa length:sizeof(fa) atIndex:0];
++                                wm3_mark(wm3,W_PACK);
+                                 [compute dispatchThreadgroups:MTLSizeMake((out_w + 7) / 8, (out_h + 7) / 8, 1)
+                                         threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                                 [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+@@ -7209,6 +7480,7 @@
+                                 [compute setTexture:snap_d atIndex:2];
+                                 [compute setTexture:snap_m atIndex:3];
+                                 [compute setBytes:&sa length:sizeof(sa) atIndex:0];
++                                wm3_mark(wm3,W_SNAPSHOT);
+                                 [compute dispatchThreadgroups:MTLSizeMake((sw + 15) / 16, (sh + 15) / 16, 1)
+                                         threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                                 compute_dirty = 1;
+@@ -7287,6 +7559,7 @@
+                             }];
+                             atomic_fetch_add(&cb_inflight, 1);
+                             [mfx_cb commit];
++                            if (wm3_set) wm3_scaled+=2;
+                             id<MTLComputePipelineState> fp = mfx_finish_for_output(out_tex, dst_rgb9e5, use_sharp);
+                             if (fp) {
+                                 struct mfx_finish_args fa = { out_w, out_h, use_sharp, 0.0f };
+@@ -7296,6 +7569,7 @@
+                                 [compute setTexture:out_tex atIndex:0];
+                                 [compute setTexture:dst_tex atIndex:1];
+                                 [compute setBytes:&fa length:sizeof(fa) atIndex:0];
++                                wm3_mark(wm3,W_PACK);
+                                 [compute dispatchThreadgroups:MTLSizeMake((out_w + 7) / 8, (out_h + 7) / 8, 1)
+                                         threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                                 [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+@@ -7317,6 +7591,7 @@
+                     [compute setTexture:color_view atIndex:0];
+                     [compute setTexture:dst_tex atIndex:1];
+                     [compute setBytes:sizes length:sizeof(sizes) atIndex:0];
++                    wm3_mark(wm3,W_UPSCALE);
+                     [compute dispatchThreadgroups:MTLSizeMake((out_w + 7) / 8, (out_h + 7) / 8, 1)
+                             threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                     [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+@@ -7330,6 +7605,7 @@
+                 FP_COUNT(o[2] | 1);
+                 BLIT
+                 gt_pre[0]++; gt_pre_bytes += o[4];
++                wm3_mark(wm3,W_TRANSFER);
+                 [blit copyFromBuffer:OBJ(o[0]) sourceOffset:o[1] toBuffer:OBJ(o[2]) destinationOffset:o[3] size:o[4]];
+                 break;
+             case K_FILL:
+@@ -7338,6 +7614,7 @@
+                 FP_COUNT(o[0] | 2);
+                 BLIT
+                 gt_pre[1]++; gt_pre_bytes += o[2];
++                wm3_mark(wm3,W_TRANSFER);
+                 [blit fillBuffer:OBJ(o[0]) range:NSMakeRange(o[1], o[2]) value:(uint8_t)o[3]];
+                 break;
+             case K_PASS: {
+@@ -7429,6 +7706,7 @@
+                             [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                             compute_dirty = 0;
+                         }
++                        wm3_mark(wm3,W_CLAMP);
+                         dispatch_clamp_batch(compute, scratch, jobs_off, ji);
+                         RESET_COMPUTE_CACHE();
+                     }
+@@ -7493,6 +7771,7 @@
+                                             [compute setBuffer:rect_scratch offset:out_off atIndex:2];
+                                             [compute setBytes:&prm length:sizeof(prm) atIndex:3];
+                                             [compute setBuffer:(is_idx ? OBJ(ro[6]) : scratch) offset:(is_idx ? ro[7] : 0) atIndex:4];
++                                            wm3_mark(wm3,W_EXPAND);
+                                             [compute dispatchThreadgroups:MTLSizeMake((max_rects + 63) / 64, 1, 1)
+                                                     threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                                         }
+@@ -7504,6 +7783,7 @@
+                                         [compute setComputePipelineState:rp];
+                                         [compute setBuffer:scratch offset:args_off atIndex:0];
+                                         [compute setBytes:&rw length:sizeof(rw) atIndex:1];
++                                        wm3_mark(wm3,W_EXPAND);
+                                         [compute dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                                                 threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+@@ -7570,7 +7850,9 @@
+                 } else {
+                     gt_cur = NULL;
+                 }
++                if (wm3) wm3_attach(wm3,WM3_RENDER,pass);
+                 render = [commands renderCommandEncoderWithDescriptor:pass];
++                if (wm3 && !render) wm3->invalid=YES;
+                 ENC_LABEL(render, 'R')
+                 if (!d16_clear_note_pass(&d16_clear_owed, at, render != nil)) { ok = 0; break; }
+                 RESET_RENDER_CACHE();
+@@ -7702,6 +7984,7 @@
+                 render_dirty = 1;
+                 FP_COUNT(fp_rp);
+                 FP_ADD(fp_rp, o[3]);
++                wm3_mark(wm3,W_DRAW);
+                 [render drawPrimitives:(MTLPrimitiveType)o[0] vertexStart:o[1] vertexCount:o[2] instanceCount:o[3] baseInstance:o[4]];
+                 break;
+             case K_DRAW_INDEXED:
+@@ -7709,6 +7992,7 @@
+                 render_dirty = 1;
+                 FP_COUNT(fp_rp);
+                 FP_ADD(fp_rp, o[5]);
++                wm3_mark(wm3,W_DRAW);
+                 [render drawIndexedPrimitives:(MTLPrimitiveType)o[0] indexCount:o[1]
+                                     indexType:o[2] ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
+                                   indexBuffer:OBJ(o[3]) indexBufferOffset:o[4]
+@@ -7721,6 +8005,7 @@
+                 BLIT
+                 gt_pre[2]++;
+                 // A combined depth-stencil texture takes its depth plane (the plane D3D12 copies as subresource plane 0).
++                wm3_mark(wm3,W_TRANSFER);
+                 [blit copyFromBuffer:OBJ(o[0]) sourceOffset:o[1] sourceBytesPerRow:o[2] sourceBytesPerImage:o[3]
+                           sourceSize:MTLSizeMake(o[10], o[11], o[12]) toTexture:OBJ(o[4]) destinationSlice:o[6]
+                     destinationLevel:o[5] destinationOrigin:MTLOriginMake(o[7], o[8], o[9])
+@@ -7732,6 +8017,7 @@
+                 FP_COUNT(o[9] | 4);
+                 BLIT
+                 gt_pre[2]++;
++                wm3_mark(wm3,W_TRANSFER);
+                 [blit copyFromTexture:OBJ(o[0]) sourceSlice:o[1] sourceLevel:o[2] sourceOrigin:MTLOriginMake(o[3], o[4], o[5])
+                            sourceSize:MTLSizeMake(o[6], o[7], o[8]) toTexture:OBJ(o[9]) destinationSlice:o[10]
+                      destinationLevel:o[11] destinationOrigin:MTLOriginMake(o[12], o[13], o[14])];
+@@ -7742,6 +8028,7 @@
+                 FP_COUNT(o[0] | 5);
+                 BLIT
+                 gt_pre[2]++;
++                wm3_mark(wm3,W_TRANSFER);
+                 [blit copyFromTexture:OBJ(o[0]) sourceSlice:o[2] sourceLevel:o[1] sourceOrigin:MTLOriginMake(o[3], o[4], o[5])
+                            sourceSize:MTLSizeMake(o[6], o[7], o[8]) toBuffer:OBJ(o[9]) destinationOffset:o[10]
+                destinationBytesPerRow:o[11] destinationBytesPerImage:o[12]
+@@ -7774,6 +8061,7 @@
+                 [render setObjectBytes:&info length:sizeof(info) atIndex:5];
+                 [render setMeshBytes:&info length:sizeof(info) atIndex:5];
+                 render_dirty = 1;
++                wm3_mark(wm3,W_DRAW);
+                 [render drawMeshThreadgroups:MTLSizeMake((count + vertices - 1) / vertices, instances, 1)
+                  threadsPerObjectThreadgroup:MTLSizeMake(vertices, 1, 1)
+                    threadsPerMeshThreadgroup:MTLSizeMake(prims, 1, 1)];
+@@ -7784,6 +8072,7 @@
+                 FP_COUNT(fp_rp);
+                 FP_ADD(fp_rp, o[0] * o[1] * o[2]);
+                 render_dirty = 1;
++                wm3_mark(wm3,W_DRAW);
+                 [render drawMeshThreadgroups:MTLSizeMake(o[0], o[1], o[2])
+                  threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
+                    threadsPerMeshThreadgroup:MTLSizeMake(o[3], o[4], o[5])];
+@@ -7803,6 +8092,7 @@
+                     cur_cpipe = 0;
+                     [compute setTexture:OBJ(o[1]) atIndex:0];
+                     [compute setTexture:OBJ(o[2]) atIndex:1];
++                    wm3_mark(wm3,W_DEPTH);
+                     [compute dispatchThreadgroups:MTLSizeMake((w + 7) / 8, (h + 7) / 8, 1)
+                             threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                     [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+@@ -7831,6 +8121,7 @@
+                         // only transfer. K_PASS below still emits the original full clear.
+                         // Neither Rust twin ownership nor backing/view lifetime is changed.
+                         BLIT
++                        wm3_mark(wm3,W_D16);
+                         d16_clear_pending_bytes = w * h * 4; // useful scratch payload (write + read; no padding)
+                         break;
+                     }
+@@ -7853,9 +8144,11 @@
+                         [compute setTexture:sv atIndex:0];
+                         [compute setBuffer:scratch offset:0 atIndex:0];
+                         [compute setBytes:&stride length:sizeof(stride) atIndex:1];
++                        wm3_mark(wm3,W_D16);
+                         [compute dispatchThreadgroups:MTLSizeMake((w + 7) / 8, (h + 7) / 8, 1)
+                                 threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                         BLIT
++                        wm3_mark(wm3,W_D16);
+                         [blit copyFromBuffer:scratch sourceOffset:0 sourceBytesPerRow:bpr sourceBytesPerImage:bytes
+                                   sourceSize:MTLSizeMake(w, h, 1)
+                                    toTexture:dt destinationSlice:ds destinationLevel:dl
+@@ -7867,6 +8160,7 @@
+                         id<MTLBuffer> scratch = sync_depth_scratch_buf(bytes, &cb_retain);
+                         if (!scratch) break;
+                         BLIT
++                        wm3_mark(wm3,mode==0 ? W_D16:W_DEPTH);
+                         [blit copyFromTexture:st sourceSlice:ss sourceLevel:sl
+                                  sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                                      toBuffer:scratch destinationOffset:0
+@@ -7896,6 +8190,7 @@
+                 if (o[1]) [compute setTexture:OBJ(o[1]) atIndex:0];
+                 if (o[2]) [compute setTexture:OBJ(o[2]) atIndex:1];
+                 if (o[3]) [compute setTexture:OBJ(o[3]) atIndex:2];
++                wm3_mark(wm3,W_AMBIENT);
+                 [compute dispatchThreadgroups:MTLSizeMake(o[4], o[5], o[6])
+                         threadsPerThreadgroup:tgs[o[0]]];
+                 [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+@@ -7926,6 +8221,7 @@
+                     RESET_COMPUTE_CACHE();
+                     [compute setBuffer:OBJ(o[1]) offset:o[2] atIndex:0];
+                     [compute setBytes:&ca length:sizeof(ca) atIndex:1];
++                    wm3_mark(wm3,W_CLEAR);
+                     [compute dispatchThreadgroups:MTLSizeMake((ca.w + 63) / 64, 1, 1)
+                             threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                     compute_dirty = 1;
+@@ -7939,9 +8235,11 @@
+                     [compute setTexture:OBJ(o[1]) atIndex:0];
+                     [compute setBytes:&ca length:sizeof(ca) atIndex:0];
+                     if (mode <= 3) {
++                        wm3_mark(wm3,W_CLEAR);
+                         [compute dispatchThreadgroups:MTLSizeMake((ca.w + 7) / 8, (ca.h + 7) / 8, 1)
+                                 threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                     } else {
++                        wm3_mark(wm3,W_CLEAR);
+                         [compute dispatchThreadgroups:MTLSizeMake((ca.w + 7) / 8, (ca.h + 7) / 8, z)
+                                 threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                     }
+@@ -7998,6 +8296,7 @@
+                 [compute setAccelerationStructure:OBJ(o[0]) atBufferIndex:0];
+                 [compute setBytes:&va length:sizeof va atIndex:1];
+                 [compute setBuffer:o[1] ? OBJ(o[1]) : rt_view_counts offset:o[1] ? o[2] : 0 atIndex:2];
++                wm3_mark(wm3,W_VIEW);
+                 [compute dispatchThreadgroups:MTLSizeMake((vw + 7) / 8, (vh + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                 [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                 compute_dirty = 0;
+@@ -8044,6 +8343,7 @@
+                 [compute setBuffer:dsrc offset:dat atIndex:0];
+                 [compute setBuffer:dout offset:o[4] atIndex:1];
+                 [compute setBytes:&da length:sizeof da atIndex:2];
++                wm3_mark(wm3,W_DECODE);
+                 [compute dispatchThreadgroups:MTLSizeMake((dthreads + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                 // Keep dirty so the next ordinary consumer is stock. End/split invalidates
+                 // the run; an unknown/skipped/intervening opcode cannot match its immediate PC.
+@@ -8101,6 +8401,7 @@
+                 [compute setBuffer:g[9] ? OBJ(g[9]) : pvb offset:g[9] ? g[10] : pvat atIndex:2];
+                 [compute setBuffer:ppool offset:o[1] atIndex:3];
+                 [compute setBytes:&pa length:sizeof pa atIndex:4];
++                wm3_mark(wm3,W_POSITION);
+                 [compute dispatchThreadgroups:MTLSizeMake((ptriangles + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                 compute_dirty = 1;
+                 break;
+@@ -8146,6 +8447,7 @@
+ #undef ROSTER_RECORD
+ #undef FLUSH_PRE_MFX
+         if (!ok || !d16_clear_can_commit(&d16_clear_owed)) {
++            if (wm3_active) wm3_active->invalid=YES;
+             a->bad = at;
+             if (rt_scratch_serial_slot) *rt_scratch_serial_slot = 0;
+             pthread_mutex_unlock(&submit_lock);
+@@ -8228,6 +8530,7 @@
+             while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
+         }];
+         atomic_fetch_add(&cb_inflight, 1); atomic_store(&cb_last_commit_ns, now_ns());
++        if (wm3) wm3_seal(wm3,commands,@"submit");
+         [commands commit];
+         if (rt_index_skips) {
+             static u64 rt_index_skips_total;

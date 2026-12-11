@@ -1,0 +1,22 @@
+--- a/tools/macos/metal-bridge.sh
++++ b/tools/macos/metal-bridge.sh
+@@ -5012,7 +5012,18 @@
+     return mfx_unit_exp;
+ }
+ 
+-struct clear_uav_args { uint32_t v[4]; uint32_t x0, y0, w, h, slices, channels; };
++// ClearUavArgs starts with Metal uint4: 16-byte alignment rounds 40 live bytes to 48.
++// The existing designated initializer zero-initializes the two trailing words.
++struct clear_uav_args { _Alignas(16) uint32_t v[4]; uint32_t x0, y0, w, h, slices, channels, pad[2]; };
++_Static_assert(sizeof(struct clear_uav_args)==48 && _Alignof(struct clear_uav_args)==16, "ClearUavArgs ABI");
++_Static_assert(__builtin_offsetof(struct clear_uav_args, v)==0, "ClearUavArgs.v");
++_Static_assert(__builtin_offsetof(struct clear_uav_args, x0)==16, "ClearUavArgs.x0");
++_Static_assert(__builtin_offsetof(struct clear_uav_args, y0)==20, "ClearUavArgs.y0");
++_Static_assert(__builtin_offsetof(struct clear_uav_args, w)==24, "ClearUavArgs.w");
++_Static_assert(__builtin_offsetof(struct clear_uav_args, h)==28, "ClearUavArgs.h");
++_Static_assert(__builtin_offsetof(struct clear_uav_args, slices)==32, "ClearUavArgs.slices");
++_Static_assert(__builtin_offsetof(struct clear_uav_args, channels)==36, "ClearUavArgs.channels");
++_Static_assert(__builtin_offsetof(struct clear_uav_args, pad)==40, "ClearUavArgs.pad");
+ 
+ static id<MTLComputePipelineState> clear_uav_pipeline(u64 mode)
+ {

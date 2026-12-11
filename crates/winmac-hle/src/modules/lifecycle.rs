@@ -580,6 +580,10 @@ extern "system" fn window_proc(
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
+    end_title_with_outcome(why, Box::new(move |_| then()));
+}
+
+fn end_title_with_outcome(why: &'static str, then: Box<dyn FnOnce(bool) + Send>) {
     static ENDING: AtomicBool = AtomicBool::new(false);
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
@@ -594,11 +598,11 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     // Whoever comes first (the routines or the deadline) runs `then`; the
     // other waits for it, so the process never ends halfway through.
     let then = std::sync::Arc::new(Mutex::new(Some(then)));
-    let finish = move |how: &str| {
+    let finish = move |how: &str, suspended: bool| {
         let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
         tracing::info!("{how}; ending the title");
         if let Some(then) = then.take() {
-            then();
+            then(suspended);
         }
         end();
     };
@@ -607,12 +611,103 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     // thread and wait for it inside the routine.
     std::thread::spawn(move || {
         constrain_then_suspend(&constrain, &suspend);
-        finish("title suspended");
+        finish("title suspended", true);
     });
     std::thread::spawn(move || {
         std::thread::sleep(SUSPEND_DEADLINE);
-        late("title did not finish suspending in time");
+        late("title did not finish suspending in time", false);
     });
+}
+
+/// A local guarded Beta run owns a one-shot private mailbox and independent save data.
+/// A plain release has no watcher; normal launches have no diagnostic variables.
+#[cfg(feature = "diagnostics")]
+pub fn watch_diagnostic_quit(data_dir: &std::path::Path) {
+    use std::io::Read;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::{Component, PathBuf};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    if std::env::var("WINMAC_PERF_AB").ok().as_deref() != Some("1") {
+        return;
+    }
+    let (Some(expected_data), Some(control), Ok(nonce)) = (
+        std::env::var_os("WINMAC_DIAG_QUIT_DATA").map(PathBuf::from),
+        std::env::var_os("WINMAC_DIAG_QUIT_DIR").map(PathBuf::from),
+        std::env::var("WINMAC_DIAG_QUIT_NONCE"),
+    ) else {
+        return;
+    };
+    let data_parent = data_dir.parent();
+    let is_copied_arm = matches!(data_dir.file_name().and_then(|p| p.to_str()), Some("A" | "B"))
+        && data_parent
+            .and_then(|p| p.file_name())
+            .and_then(|p| p.to_str())
+            .and_then(|p| p.strip_prefix("pair-"))
+            .is_some_and(|p| {
+                p.len() == 8
+                    && p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            })
+        && data_parent
+            .and_then(|p| p.parent())
+            .and_then(|p| p.file_name())
+            .and_then(|p| p.to_str())
+            == Some("WinMac Beta Diagnostics");
+    if !is_copied_arm
+        || data_dir != expected_data.as_path()
+        || !data_dir.is_absolute()
+        || !control.is_absolute()
+        || [data_dir, control.as_path()].iter().any(|p| {
+            p.components().any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+        })
+        || control.file_name().and_then(|p| p.to_str()) != Some("quit-control")
+        || nonce.len() != 64
+        || !nonce.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("winmac-diagnostic-quit".into())
+        .spawn(move || {
+            let prefix = format!("winmac beta diagnostic quit v1 {nonce}");
+            let expected = format!("winmac-beta-quit-v1\n{nonce}\n");
+            let request = control.join("request");
+            let deadline = std::time::Instant::now() + Duration::from_secs(420);
+            eprintln!("{prefix} ready");
+            while std::time::Instant::now() < deadline {
+                if let Ok(file) = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(&request)
+                    && file.metadata().is_ok_and(|m| {
+                        m.is_file()
+                            && m.len() == expected.len() as u64
+                            && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                    })
+                {
+                    let mut bytes = Vec::with_capacity(expected.len() + 1);
+                    if file
+                        .take(expected.len() as u64 + 1)
+                        .read_to_end(&mut bytes)
+                        .is_ok()
+                        && bytes.as_slice() == expected.as_bytes()
+                    {
+                        eprintln!("{prefix} accepted");
+                        end_title_with_outcome(
+                            "diagnostic quit",
+                            Box::new(move |suspended| {
+                                let outcome = if suspended { "suspended" } else { "timeout" };
+                                eprintln!("{prefix} {outcome}");
+                            }),
+                        );
+                        return;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        });
 }
 
 /// Runs the constrained-change routines (constrained), then the suspend

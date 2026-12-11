@@ -1261,8 +1261,17 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
     // pipeline a call.
     if let Some(mut d) = decoded {
         d.passes.sort_by_key(|p| p.pass as u8);
+        static DECODE_SCOPE: OnceLock<bool> = OnceLock::new();
+        let scoped = *DECODE_SCOPE.get_or_init(|| std::env::var("WINMAC_METAL_RT_DECODE_SCOPE").is_ok_and(|v| v == "1"));
         for p in &d.passes {
-            stream.rt_decode(p.pass, p.source, (d.buffer.handle, p.out), p.count, p.argument, p.most, unmapped);
+            if scoped && matches!(p.pass, RtPass::Indices) {
+                // d.buffer is a fresh layer allocation never registered in the guest map;
+                // the input is a guest place, re-resolved by the fixup below. All writes to
+                // d.buffer are these disjoint `out.at` extents. No data are cached/reused.
+                stream.rt_decode_scoped_indices(p.source, (d.buffer.handle, p.out), p.count, p.argument, p.most, unmapped, p.len);
+            } else {
+                stream.rt_decode(p.pass, p.source, (d.buffer.handle, p.out), p.count, p.argument, p.most, unmapped);
+            }
             stream.fix_place(1, 2, p.va, p.len);
             match p.pass {
                 RtPass::Indices => count(C_DECODED, 1),

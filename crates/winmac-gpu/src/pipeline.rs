@@ -168,23 +168,21 @@ fn spill(shader: &Shader, full: &[u8; 32]) {
 #[cfg(windows)]
 fn spill_to(dir: &std::path::Path, shader: &Shader, full: &[u8; 32]) {
     let path = spill_path(dir, full);
-    let there = std::fs::File::open(&path).is_ok();
-    if !there {
-        let Some(shard) = path.parent() else { return };
-        let mut container = shader.container.lock().unwrap_or_else(|e| e.into_inner());
+    let there = container_prep::has_spilled_bytes(&path, shader.size);
+    container_prep::spill_live(&shader.container, &shader.spilled, *full, |bytes| {
+        if there {
+            return true;
+        }
+        let Some(shard) = path.parent() else { return false };
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         let ok = crate::make_dir(shard).is_ok()
-            && std::fs::write(&tmp, &*container).is_ok()
+            && std::fs::write(&tmp, bytes).is_ok()
             && std::fs::rename(&tmp, &path).is_ok();
         if !ok {
             let _ = std::fs::remove_file(&tmp);
-            return;
         }
-        *container = Vec::new();
-    } else {
-        *shader.container.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
-    }
-    let _ = shader.spilled.set(*full);
+        ok
+    });
 }
 
 impl Shader {
@@ -241,24 +239,44 @@ pub(crate) struct Translated {
 
 #[cfg(windows)]
 impl Shader {
+    fn read_spill(&self, dir: &std::path::Path, full: &[u8; 32]) -> Option<Vec<u8>> {
+        container_prep::read_spilled(&spill_path(dir, full), self.size)
+    }
+
+    fn original_for_link(&self) -> Vec<u8> {
+        container_prep::original_for_link(&self.container, &self.spilled, |full| self.read_spill(SPILL_DIR.get()?, full))
+    }
+
     /// The translation, made on first use (or taken from the cache); a
     /// shader that does not translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
                 let (started, cpu) = (std::time::Instant::now(), thread_cpu());
+                let mut prep = prep_watch::enabled().then(prep_watch::Prep::default);
                 let (done, cached) = {
                     let mut container = self.container.lock().unwrap_or_else(|e| e.into_inner());
                     if container.is_empty()
                         && let (Some(full), Some(dir)) = (self.spilled.get(), SPILL_DIR.get())
                     {
-                        *container = crate::read_file(&spill_path(dir, full)).unwrap_or_default();
+                        let spill = prep.as_ref().map(|_| std::time::Instant::now());
+                        *container = self.read_spill(dir, full).unwrap_or_default();
+                        if let (Some(p), Some(start)) = (&mut prep, spill) {
+                            p.spill = Some(start.elapsed());
+                        }
                     }
                     let _ = winmac_shader::emit::code_table_loads();
                     let _ = winmac_shader::emit::halves_order_sites();
-                    let done = translate(&container, self.options);
+                    // In-memory bytes still match the ID computed at interning. A spill is
+                    // read from disk: retain content-based layout selection for that case.
+                    let input_id = self.spilled.get().is_none().then_some(self.hash.as_str());
+                    let done = translate(&container, input_id, self.options, prep.as_mut());
                     note_code_table_loads(&self.hash, &done);
                     note_halves_order(&self.hash, &done);
+                    // These TLS diagnostic notes describe only the stock translation.
+                    if let Ok(stock) = &done.0 {
+                        temporal_resolve_clean::prepare(self, &container, &stock.host);
+                    }
                     // After the translation, not before: if it panics, the
                     // bytes are still there for the next try.
                     let keep = link_mesh_outputs() && done.0.as_ref().is_ok_and(|t| {
@@ -274,6 +292,9 @@ impl Shader {
                 };
                 let ms = started.elapsed().as_millis() as u64;
                 let (user_ms, kernel_ms) = thread_cpu_since(cpu);
+                if let Some(p) = prep {
+                    p.log(self.stage, &self.hash, self.size, cached, done.is_ok());
+                }
                 match &done {
                     Ok(t) => {
                         tracing::info!(
@@ -395,44 +416,62 @@ fn thread_cpu_since(then: (u64, u64)) -> (u64, u64) {
 #[cfg(windows)]
 fn translate(
     container: &[u8],
+    input_id: Option<&str>,
     options: Option<winmac_shader::emit::Options>,
+    mut prep: Option<&mut prep_watch::Prep>,
 ) -> (Result<Translated, String>, bool) {
-    let (host, cached) = match options {
+    let host = || match options {
         Some(options) => crate::shader_cache::host_shader_with(container, options),
         None => crate::shader_cache::host_shader(container),
     };
-    (host.and_then(|host| with_resources(container, host)), cached)
+    let (host, cached) = if let Some(p) = prep.as_deref_mut() {
+        let (result, host_time) = prep_watch::host(host);
+        p.host = host_time;
+        result
+    } else {
+        host()
+    };
+    (host.and_then(|host| with_resources(container, input_id, host, prep)), cached)
 }
 
 #[cfg(windows)]
 fn with_resources(
     container: &[u8],
+    input_id: Option<&str>,
     host: winmac_shader::emit::HostShader,
+    mut prep: Option<&mut prep_watch::Prep>,
 ) -> Result<Translated, String> {
     use winmac_shader::{Container, FourCC, HwStage};
-    let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let program = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
-        Some(part) => winmac_shader::native_programs(part.data)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .find(|p| {
-                matches!(
-                    p.stage,
-                    HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-                )
-            }),
-        None => None,
-    };
+    let unpack = prep.as_ref().map(|_| std::time::Instant::now());
+    let program = (|| -> Result<_, String> {
+        let c = Container::parse(container).map_err(|e| e.to_string())?;
+        Ok(match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
+            Some(part) => winmac_shader::native_programs(part.data)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs)),
+            None => None,
+        })
+    })();
+    if let (Some(p), Some(start)) = (prep.as_deref_mut(), unpack) {
+        p.unpack = Some(start.elapsed());
+    }
+    let program = program?;
+    let decode = prep.as_ref().map(|_| std::time::Instant::now());
     let format = program.as_ref().is_some_and(|p| reads_formats(&p.code));
+    if let (Some(p), Some(start)) = (prep, decode) {
+        p.formats = Some(start.elapsed());
+    }
     // mac (`WINMAC_SHADER_REPLACE`): a named program's replacement has its host-computed
     // user-data words after the console layout's own.
     if crate::shader_replace::on()
         && let Some(p) = &program
     {
-        crate::shader_replace::note_layout(
-            &blake3::hash(container).to_hex()[..16],
-            crate::shader_replace::layout_words(&p.layout),
-        );
+        container_prep::with_layout_id(input_id, container, |id| {
+            if crate::shader_replace::names(id) {
+                crate::shader_replace::note_layout(id, crate::shader_replace::layout_words(&p.layout));
+            }
+        });
     }
     let used = program.map(|p| p.used).unwrap_or_default();
     Ok(Translated { host, used, format })
@@ -601,11 +640,7 @@ pub(crate) fn translate_linked(
         ps.map(|p| &p.full_hash),
         options,
         merge_mesh_rows(),
-        || {
-            let mesh_bytes = ms.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let pixel_bytes = ps.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
-            (mesh_bytes, pixel_bytes)
-        },
+        || (ms.original_for_link(), ps.map(Shader::original_for_link)),
     );
     let result = match translated {
         Ok((ms_host, ps_host)) => {
@@ -1349,6 +1384,12 @@ pub(crate) mod metal;
 mod library;
 #[cfg(windows)]
 mod make;
+#[cfg(any(windows, test))]
+mod container_prep;
+#[cfg(windows)]
+pub(crate) mod prep_watch;
+#[cfg(windows)]
+mod temporal_resolve_clean;
 
 /// Uses skipped since the last call because their pipeline was still being made when the frame's wait budget
 /// ran out (`WINMAC_LIVE_BUDGET`; for the Metal frame summary).
@@ -1368,6 +1409,7 @@ mod placed_uav_tests;
 /// early, in `dir` (a folder of the cache) across runs.
 #[cfg(windows)]
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
+    prep_watch::configure();
     if std::env::var_os("WINMAC_SPILL_SHADERS").is_some_and(|v| v != "0") {
         let spill = dir.with_file_name("shader-containers");
         if crate::make_dir(&spill).is_ok() {

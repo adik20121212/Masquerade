@@ -1,0 +1,173 @@
+--- a/tools/macos/metal-bridge.sh
++++ b/tools/macos/metal-bridge.sh
+@@ -2853,6 +2853,24 @@
+ };
+ enum { WM3_RENDER, WM3_COMPUTE, WM3_BLIT, WM3_ACCEL, WM3_CAP=2048 };
+ struct wm3_rec { uint32_t kind, tags, width, height; };
++enum { WM3_PROV_DIRECT, WM3_PROV_GUEST_INDIRECT, WM3_PROV_COMPUTE_CLAMP, WM3_PROV_DRAW_CLAMP };
++struct wm3_pso { uint64_t dxil_fnv, dxil_len; };
++struct wm3_prov {
++    struct wm3_pso pso;
++    uint64_t word, x, y, z, tx, ty, tz;
++    uint32_t encoder, route, raw, counted;
++};
++static char wm3_pso_key;
++static BOOL wm3_provenance_on(void) {
++    static BOOL on;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        const char *sampling=getenv("WINMAC_BETA_3D_BUDGET");
++        const char *trace=getenv("WINMAC_BETA_3D_PROVENANCE");
++        on=sampling && !strcmp(sampling,"1") && trace && !strcmp(trace,"1");
++    });
++    return on;
++}
+ static NSString *wm3_category(uint32_t t) {
+     const unsigned guest = W_DRAW|W_IDRAW|W_KERNEL|W_IKERNEL;
+     const unsigned bridge = W_VIEW|W_DECODE|W_POSITION|W_CLAMP|W_EXPAND|W_CLEAR|W_PACK|W_EXPOSURE|W_DEPTH;
+@@ -2896,6 +2914,8 @@
+     uint64_t identity, commit, start, end;
+     NSString *phase;
+     NSData *samples;
++    NSMutableData *provenance;
++    BOOL provenance_overflow;
+ }
+ @end
+ @implementation WM3CB
+@@ -2925,6 +2945,7 @@
+     if (!wm3_active || wm3_active->invalid) return nil;
+     if (wm3_active->cbs.count>=64) { wm3_active->invalid=YES; return nil; }
+     WM3CB *cb=[WM3CB new];
++    if (wm3_provenance_on()) cb->provenance=[NSMutableData data];
+     MTLCounterSampleBufferDescriptor *sd=[MTLCounterSampleBufferDescriptor new];
+     sd.counterSet=wm3_set; sd.storageMode=MTLStorageModeShared; sd.sampleCount=WM3_CAP;
+     cb->sb=[device newCounterSampleBufferWithDescriptor:sd error:NULL];
+@@ -2960,6 +2981,47 @@
+     if (!cb->count) { cb->invalid=YES; return; }
+     cb->recs[cb->count-1].tags|=tag;
+ }
++static inline void wm3_prov_record(WM3CB *cb, struct wm3_prov row, id<MTLComputePipelineState> pso) {
++    if (!cb || !cb->provenance || cb->provenance_overflow) return;
++    if (!cb->count || cb->recs[cb->count-1].kind != WM3_COMPUTE
++        || cb->provenance.length / sizeof row >= 4096) {
++        cb->provenance_overflow=YES; return;
++    }
++    row.encoder=cb->count-1;
++    if (pso) {
++        NSData *tag=objc_getAssociatedObject(pso,&wm3_pso_key);
++        if (tag.length==sizeof row.pso) memcpy(&row.pso,tag.bytes,sizeof row.pso);
++    }
++    [cb->provenance appendBytes:&row length:sizeof row];
++}
++static NSArray *wm3_prov_row(WM3CB *cb, unsigned encoder) {
++    NSMutableArray *out=[NSMutableArray array];
++    const struct wm3_prov *rows=cb->provenance.bytes;
++    const unsigned count=(unsigned)(cb->provenance.length/sizeof(*rows));
++    for (unsigned i=0;i<count;i++) {
++        const struct wm3_prov *p=&rows[i];
++        if (p->encoder>encoder) break;
++        if (p->encoder<encoder) continue;
++        NSString *kind=p->route==WM3_PROV_DIRECT ? @"direct" :
++            p->route==WM3_PROV_GUEST_INDIRECT ? @"indirect" :
++            p->route==WM3_PROV_COMPUTE_CLAMP ? @"compute_clamp" : @"draw_clamp";
++        NSMutableDictionary *e=[@{@"op":kind, @"word":@(p->word)} mutableCopy];
++        if (p->pso.dxil_len) {
++            e[@"fnv"]=[NSString stringWithFormat:@"%016llx",p->pso.dxil_fnv];
++            e[@"dxil_bytes"]=@(p->pso.dxil_len);
++        }
++        if (p->route==WM3_PROV_DIRECT) e[@"groups"]=@[@(p->x),@(p->y),@(p->z)];
++        if (p->route<=WM3_PROV_GUEST_INDIRECT) e[@"threads"]=@[@(p->tx),@(p->ty),@(p->tz)];
++        if (p->route==WM3_PROV_GUEST_INDIRECT) {
++            e[@"records_cap"]=@(p->x); e[@"raw"]=@(p->raw); e[@"counted"]=@(p->counted);
++        }
++        if (p->route>=WM3_PROV_COMPUTE_CLAMP) {
++            e[@"jobs"]=@(p->x); e[@"records_cap_sum"]=@(p->y); e[@"counted_jobs"]=@(p->z);
++        }
++        [out addObject:e];
++    }
++    return out;
++}
+ static void wm3_seal(WM3CB *cb, id<MTLCommandBuffer> commands, NSString *phase) {
+     if (!cb) return;
+     if (!commands) { wm3_active->invalid=YES; return; }
+@@ -2993,8 +3055,17 @@
+             if (!a || b<=a || b==MTLCounterErrorValue) return nil;
+             [pairs addObject:@[@(a),@(b)]];
+         }
+-        [out addObject:@{@"kind":names[r->kind], @"category":wm3_category(r->tags),
+-            @"label":wm3_label(r), @"width":@(r->width), @"height":@(r->height), @"ranges":pairs}];
++        NSMutableDictionary *entry=[@{@"kind":names[r->kind], @"category":wm3_category(r->tags),
++            @"label":wm3_label(r), @"width":@(r->width), @"height":@(r->height), @"ranges":pairs} mutableCopy];
++        // Keep timing-only J format and begin/end counter indexes unchanged.
++        // Publish CPU provenance only for the mixed compute targets and controls.
++        if (cb->provenance && r->kind==WM3_COMPUTE) {
++            entry[@"provenance_overflow"]=@(cb->provenance_overflow);
++            if (!cb->provenance_overflow &&
++                (r->tags & (W_CLAMP|W_D16|W_CLEAR|W_KERNEL|W_IKERNEL)))
++                entry[@"ops"]=wm3_prov_row(cb,i);
++        }
++        [out addObject:entry];
+     }
+     return at==cb->slots ? out:nil;
+ }
+@@ -4318,9 +4389,13 @@
+         }
+         a->handle = hand_out(pipeline);
+         const char *conc_list = getenv("WINMAC_METAL_CONCURRENT_PIPES");
+-        if (conc_list || getenv("WINMAC_METAL_GPU_TIMES") || fence_probe_mode() || roster_on()) {
++        if (conc_list || getenv("WINMAC_METAL_GPU_TIMES") || fence_probe_mode() || roster_on() || wm3_provenance_on()) {
+             u64 h = 1469598103934665603ull;
+             for (u64 i = 0; i < a->len; i++) h = (h ^ ((const unsigned char *)(uintptr_t)a->dxil)[i]) * 1099511628211ull;
++            if (wm3_provenance_on()) {
++                struct wm3_pso tag={ .dxil_fnv=h, .dxil_len=a->len };
++                objc_setAssociatedObject(pipeline,&wm3_pso_key,[NSData dataWithBytes:&tag length:sizeof tag],OBJC_ASSOCIATION_RETAIN);
++            }
+             // DXIL FNV for source shader 2dc364df5d3278b8, as verified in the
+             // matching pipeline logs. Unknown variants fail closed.
+             if (fence_probe_mode() && h == 0xc456d36ade4548b4ull && a->len == 58500)
+@@ -6927,6 +7002,12 @@
+                                 compute_dirty = 0;
+                             }
+                             wm3_mark(wm3,W_CLAMP);
++                            if (wm3 && wm3->provenance && ji) {
++                                uint64_t caps=0, counted_jobs=0;
++                                for (uint64_t q=0;q<ji;q++) { caps+=jobs[q].records; counted_jobs+=jobs[q].counted!=0; }
++                                wm3_prov_record(wm3,(struct wm3_prov){.route=WM3_PROV_COMPUTE_CLAMP,.word=at,
++                                    .x=ji,.y=caps,.z=counted_jobs},nil);
++                            }
+                             dispatch_clamp_batch(compute, scratch, jobs_off, ji);
+                             atomic_fetch_add(&ind_clamp_batches, 1);
+                             // End and restart the compute encoder so the indirect command
+@@ -6979,6 +7060,9 @@
+                         cur_ctlab = 0;
+                     }
+                     wm3_mark(wm3,W_IKERNEL);
++                    if (wm3 && wm3->provenance)
++                        wm3_prov_record(wm3,(struct wm3_prov){.route=WM3_PROV_GUEST_INDIRECT,
++                            .word=at,.x=records,.tx=o[13],.ty=o[14],.tz=o[15],.raw=direct,.counted=o[5]!=0},OBJ(o[8]));
+                     if (direct)
+                         [compute dispatchThreadgroupsWithIndirectBuffer:OBJ(o[1]) indirectBufferOffset:o[2]
+                                                  threadsPerThreadgroup:MTLSizeMake(o[13], o[14], o[15])];
+@@ -7124,6 +7208,9 @@
+                     cur_ctlab = 0;
+                 }
+                 wm3_mark(wm3,W_KERNEL);
++                if (wm3 && wm3->provenance)
++                    wm3_prov_record(wm3,(struct wm3_prov){.route=WM3_PROV_DIRECT,.word=at,
++                        .x=o[5],.y=o[6],.z=o[7],.tx=o[8],.ty=o[9],.tz=o[10]},shadow_alt ?: tuned ?: OBJ(o[0]));
+                 [compute dispatchThreadgroups:MTLSizeMake(o[5], o[6], o[7])
+                         threadsPerThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
+                 if (pin_shadow922e_cb) {
+@@ -7718,6 +7805,12 @@
+                             compute_dirty = 0;
+                         }
+                         wm3_mark(wm3,W_CLAMP);
++                        if (wm3 && wm3->provenance && ji) {
++                            uint64_t caps=0, counted_jobs=0;
++                            for (uint64_t q=0;q<ji;q++) { caps+=jobs[q].records; counted_jobs+=jobs[q].counted!=0; }
++                            wm3_prov_record(wm3,(struct wm3_prov){.route=WM3_PROV_DRAW_CLAMP,.word=at,
++                                .x=ji,.y=caps,.z=counted_jobs},nil);
++                        }
+                         dispatch_clamp_batch(compute, scratch, jobs_off, ji);
+                         RESET_COMPUTE_CACHE();
+                     }

@@ -432,6 +432,25 @@ fn pump(s: &mut State) -> u32 {
                     res
                 };
                 segment.expand_rects();
+                if super::stream::clear_load_census_enabled()
+                    && !need_barrier
+                    && let Some(census) = segment.clear_load_seam_census(
+                        resolved.as_ref().map_or_else(|| segment.stream.words(), |(words, _)| words.as_slice()),
+                    )
+                    && census.same_color_store_load != 0
+                {
+                    // No scheduling consumes this certificate. Keep segmentation,
+                    // shader/draw state, fences and all submitted words stock.
+                    static REPORTS: AtomicU64 = AtomicU64::new(0);
+                    if REPORTS.fetch_add(1, Ordering::Relaxed) < 8 {
+                        tracing::info!(
+                            same = census.same_color_store_load,
+                            certified_empty = census.attachment_only,
+                            first = ?census.first,
+                            "metal: Rust clear/load packet certification (no scheduling change)"
+                        );
+                    }
+                }
                 if let Some((w, b)) = resolved {
                     batch_words.extend_from_slice(&w);
                     keep_bytes.push(b);

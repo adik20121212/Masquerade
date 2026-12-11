@@ -1,0 +1,154 @@
+--- a/tools/macos/metal-bridge.sh
++++ b/tools/macos/metal-bridge.sh
+@@ -1842,6 +1842,131 @@
+                 err.localizedDescription.UTF8String ?: "?");
+     }
+     return fg_snap_pso[idx];
++}
++
++// Opt-in only. The submit lock serializes pipeline selection and the snapshot.
++// Stage 16x16 pixels + a three-pixel halo. Clamping repeats edge samples;
++// strict depth comparison preserves the first valid sample in row-major order.
++// All 256 lanes, including padding in the final tile, reach the barrier first.
++static id<MTLComputePipelineState> mfx_fg_tile_snapshot(int is_r32)
++{
++    static int requested;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        const char *v = getenv("WINMAC_BETA_FG_SNAP_TILE");
++        requested = v && !strcmp(v, "1");
++    });
++    if (!requested || !device) return nil;
++    static id<MTLComputePipelineState> pso[2];
++    static int attempted;
++    int ix = is_r32 ? 1 : 0;
++    if (attempted) return pso[ix];
++    attempted = 1;
++    static NSString *const src =
++        @"#include <metal_stdlib>\n"
++        @"using namespace metal;\n"
++        @"struct FgSnapArgs { uint w; uint h; float mv_sx; float mv_sy; uint depth_rev; uint clean; };\n"
++        @"static inline bool mv_is_bad(float4 mv, FgSnapArgs a) {\n"
++        @"    float2 px = mv.xy * float2(a.mv_sx, a.mv_sy);\n"
++        @"    return !isfinite(mv.x) || !isfinite(mv.y)\n"
++        @"        || fabs(mv.x) > 4096.0f || fabs(mv.y) > 4096.0f\n"
++        @"        || fabs(px.x) > float(a.w) || fabs(px.y) > float(a.h);\n"
++        @"}\n"
++        @"static inline bool depth_is_closer(float cand, float cur, uint depth_rev) {\n"
++        @"    return depth_rev != 0u ? (cand > cur) : (cand < cur);\n"
++        @"}\n"
++        @"kernel void fg_snap_depth_mv(\n"
++        @"    depth2d<float, access::read> src_d [[texture(0)]],\n"
++        @"    texture2d<float, access::read> src_m [[texture(1)]],\n"
++        @"    texture2d<float, access::write> dst_d [[texture(2)]],\n"
++        @"    texture2d<float, access::write> dst_m [[texture(3)]],\n"
++        @"    constant FgSnapArgs &a [[buffer(0)]],\n"
++        @"    uint2 gid [[thread_position_in_grid]], uint2 tid [[thread_position_in_threadgroup]], uint index [[thread_index_in_threadgroup]])\n"
++        @"{\n"
++        @"    threadgroup float depth[484];\n"
++        @"    threadgroup float2 motion[484];\n"
++        @"    threadgroup uint good[484];\n"
++        @"    for (uint i=index; i<484u; i+=256u){\n"
++        @"        int2 xy=int2(gid-tid)+int2(i%22u,i/22u)-3;\n"
++        @"        uint2 pos=uint2(clamp(xy,int2(0),int2(a.w-1,a.h-1)));\n"
++        @"        float4 nm=src_m.read(pos);\n"
++        @"        float nd=src_d.read(pos);\n"
++        @"        motion[i]=nm.xy;\n"
++        @"        depth[i]=nd;\n"
++        @"        good[i]=!mv_is_bad(nm, a);\n"
++        @"    }\n"
++        @"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
++        @"    if(gid.x>=a.w||gid.y>=a.h)return;\n"
++        @"    int mid=int(tid.y*22+tid.x)+69;\n"
++        @"    float d0=depth[mid];float d_clean=isfinite(d0)?d0:(a.depth_rev!=0u?0.f:1.f);\n"
++        @"    dst_d.write(float4(d_clean,0,0,1),gid);\n"
++        @"    bool bad=good[mid]==0;\n"
++        @"    float2 best_m=motion[mid];\n"
++        @"    if(a.clean==0u){dst_m.write(float4(best_m,0,1),gid);return;}\n"
++        @"    if(bad) best_m=float2(0);\n"
++        @"    float best_d=bad?(a.depth_rev!=0u?-1.f:2.f):d_clean;\n"
++        @"    int radius=bad?3:1;\n"
++        @"    for(int dy=-radius;dy<=radius;++dy){\n"
++        @"       for(int dx=-radius;dx<=radius;++dx){\n"
++        @"          int j=mid+dy*22+dx;\n"
++        @"          float nd=depth[j];\n"
++        @"          if(good[j] && isfinite(nd) && depth_is_closer(nd,best_d,a.depth_rev)){best_d=nd;best_m=motion[j];}\n"
++        @"       }\n"
++        @"    }\n"
++        @"    dst_m.write(float4(best_m,0,1),gid);\n"
++        @"}\n"
++        @"kernel void fg_snap_r32f_mv(\n"
++        @"    texture2d<float, access::read> src_d [[texture(0)]],\n"
++        @"    texture2d<float, access::read> src_m [[texture(1)]],\n"
++        @"    texture2d<float, access::write> dst_d [[texture(2)]],\n"
++        @"    texture2d<float, access::write> dst_m [[texture(3)]],\n"
++        @"    constant FgSnapArgs &a [[buffer(0)]],\n"
++        @"    uint2 gid [[thread_position_in_grid]], uint2 tid [[thread_position_in_threadgroup]], uint index [[thread_index_in_threadgroup]])\n"
++        @"{\n"
++        @"    threadgroup float depth[484];\n"
++        @"    threadgroup float2 motion[484];\n"
++        @"    threadgroup uint good[484];\n"
++        @"    for (uint i=index; i<484u; i+=256u){\n"
++        @"        int2 xy=int2(gid-tid)+int2(i%22u,i/22u)-3;\n"
++        @"        uint2 pos=uint2(clamp(xy,int2(0),int2(a.w-1,a.h-1)));\n"
++        @"        float4 nm=src_m.read(pos);\n"
++        @"        float nd=src_d.read(pos).r;\n"
++        @"        motion[i]=nm.xy;\n"
++        @"        depth[i]=nd;\n"
++        @"        good[i]=!mv_is_bad(nm, a);\n"
++        @"    }\n"
++        @"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
++        @"    if(gid.x>=a.w||gid.y>=a.h)return;\n"
++        @"    int mid=int(tid.y*22+tid.x)+69;\n"
++        @"    float d0=depth[mid];float d_clean=isfinite(d0)?d0:(a.depth_rev!=0u?0.f:1.f);\n"
++        @"    dst_d.write(float4(d_clean,0,0,1),gid);\n"
++        @"    bool bad=good[mid]==0;\n"
++        @"    float2 best_m=motion[mid];\n"
++        @"    if(a.clean==0u){dst_m.write(float4(best_m,0,1),gid);return;}\n"
++        @"    if(bad) best_m=float2(0);\n"
++        @"    float best_d=bad?(a.depth_rev!=0u?-1.f:2.f):d_clean;\n"
++        @"    int radius=bad?3:1;\n"
++        @"    for(int dy=-radius;dy<=radius;++dy){\n"
++        @"       for(int dx=-radius;dx<=radius;++dx){\n"
++        @"          int j=mid+dy*22+dx;\n"
++        @"          float nd=depth[j];\n"
++        @"          if(good[j] && isfinite(nd) && depth_is_closer(nd,best_d,a.depth_rev)){best_d=nd;best_m=motion[j];}\n"
++        @"       }\n"
++        @"    }\n"
++        @"    dst_m.write(float4(best_m,0,1),gid);\n"
++        @"}\n";
++    NSError *err = nil;
++    id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
++    NSString *names[2] = { @"fg_snap_depth_mv", @"fg_snap_r32f_mv" };
++    for (int j = 0; j < 2; ++j) {
++        id<MTLFunction> fn = [lib newFunctionWithName:names[j]];
++        id<MTLComputePipelineState> p = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
++        if (p && p.maxTotalThreadsPerThreadgroup >= 256 &&
++            p.staticThreadgroupMemoryLength <= device.maxThreadgroupMemoryLength) pso[j] = p;
++    }
++    if (!pso[ix]) fprintf(stderr, "winmac_metal: tiled snapshot unavailable; using stock: %s\n",
++                          err.localizedDescription.UTF8String ?: "device limits");
++    return pso[ix];
+ }
+ 
+ // Optional producers are retired asynchronously, except before removing an
+@@ -7200,6 +7325,19 @@
+                                     (uflags & 0x8ull) != 0 ? 1u : 0u,
+                                     fg_clean() ? 1u : 0u,
+                                 };
++                                if (sa.clean && !adaptive_fg_pipe && sw == 1920 && sh == 1080 &&
++                                    (depth_is_r32f || depth_tex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8) &&
++                                    motion_tex.pixelFormat == MTLPixelFormatRG16Float &&
++                                    depth_tex.textureType == MTLTextureType2D && motion_tex.textureType == MTLTextureType2D &&
++                                    depth_tex.sampleCount == 1 && motion_tex.sampleCount == 1 &&
++                                    snap_d.pixelFormat == MTLPixelFormatR32Float && snap_m.pixelFormat == MTLPixelFormatRG16Float) {
++                                    id<MTLComputePipelineState> tiled = mfx_fg_tile_snapshot(depth_is_r32f);
++                                    if (tiled) {
++                                        spso = tiled;
++                                        static unsigned tile_noted;
++                                        if (!tile_noted) { tile_noted = 1; fprintf(stderr, "winmac_metal: tiled FG snapshot selected (1080p, RG16F)\n"); }
++                                    }
++                                }
+                                 COMPUTE
+                                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                                 [compute setComputePipelineState:spso];

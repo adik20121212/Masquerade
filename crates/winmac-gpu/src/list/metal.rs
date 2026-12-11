@@ -188,9 +188,37 @@ pub(crate) struct Segment {
     /// was recorded (0: no commands yet). When unchanged at submission and
     /// `!pins.had_miss`, no title address in `stream` could have moved.
     pub(crate) move_epoch: u64,
+    /// Rust certification is forbidden if the title recorded any barrier in
+    /// this segment, even if its BEGIN_ONLY/read-only form emits no packet.
+    clear_load_guest_barrier: bool,
 }
 
 impl Segment {
+    /// Opt-in proof against one actual retained segment; never infer a seam
+    /// across segments later combined into the same native submission.
+    pub(crate) fn clear_load_seam_census(&self, words: &[u64]) -> Option<crate::metal::stream::ClearLoadCensus> {
+        if self.clear_load_guest_barrier
+            || !self.waits.is_empty()
+            || !self.after.is_empty()
+            || !self.twin_uses.is_empty()
+            || !self.rect_expands.is_empty()
+            || !self.staging.is_empty()
+            || !self.temp_buffers.is_empty()
+            || !self.uploads.is_empty()
+            || self.pins.had_miss
+            || !self.buffer_uploads.is_empty()
+            || !self.buffer_downloads.is_empty()
+            || !self.texbacks.is_empty()
+            || !self.gpu_writes.is_empty()
+            || !self.structures.is_empty()
+        {
+            return None;
+        }
+        crate::metal::stream::certify_clear_load_seams(words, |handle| {
+            self.keep.iter().find_map(|t| t.clear_load_base(handle))
+        })
+    }
+
     /// Expands any recorded rectangle-list input-layout vertex buffers and fills
     /// any unwrapped buffer-to-texture staging uploads from live title memory
     /// before submission.
@@ -2293,7 +2321,13 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             }
         }
         r.apply_pending_twin_uses();
-        r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
+        // Only the ordinary form of this exact approved pipeline may opt in.
+        // `DispatchX` thread counts and all other flag forms stay on stock.
+        if p.shadow922e_direct && flags == 0 {
+            r.current.stream.dispatch_shadow922e_direct(p.handle, p.threads, heaps, &args, groups);
+        } else {
+            r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
+        }
         r.current.stream.fix_bytes(&arg_fixes);
         r.arg_buf = args;
         r.arg_fixes = arg_fixes;
@@ -2312,11 +2346,19 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     dispatch_with(this, [x, y, z], flags);
 }
 
+#[inline]
+fn note_clear_load_guest_barrier(this: This) {
+    if crate::metal::stream::clear_load_census_enabled() {
+        with_state(this, |r| r.current.clear_load_guest_barrier = true);
+    }
+}
+
 extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barrier) -> u32 {
     barrier_with_scope_probe(this, count, barriers, 0)
 }
 
 fn barrier_with_scope_probe(this: This, count: u32, barriers: *const super::Barrier, probe_scope: u8) -> u32 {
+    note_clear_load_guest_barrier(this);
     let mut syncs: Vec<(Arc<MetalTexture>, bool)> = Vec::new();
     let mut touched: Vec<This> = Vec::new();
     let mut global_barrier = count == 0 || barriers.is_null();
@@ -2550,6 +2592,7 @@ unsafe fn group_textures(groups: &[BarrierGroup]) -> Result<(Vec<This>, [u64; 2]
 }
 
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    note_clear_load_guest_barrier(this);
     GROUP_COUNTS[0].fetch_add(1, Ordering::Relaxed);
     static SCOPE_PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let probe = *SCOPE_PROBE.get_or_init(|| std::env::var("WINMAC_COMPUTE_BARRIER_SCOPE_PROBE").as_deref() == Ok("1"));

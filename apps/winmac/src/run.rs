@@ -35,6 +35,38 @@ fn check_cpu_features() -> Result<()> {
     check_cpu_features_with(has_avx2, skip.as_deref())
 }
 
+#[cfg(any(windows, test))]
+fn parse_x_ffx_site(site: &str) -> Result<(u32, Vec<u8>, Vec<u8>)> {
+    let (rva, code) = site.trim().split_once(':').context("expected RVA:signature")?;
+    let rva = u32::from_str_radix(rva, 16).context("invalid RVA")?;
+    let bytes = code.as_bytes();
+    anyhow::ensure!(bytes.len() == 60 && bytes.iter().all(u8::is_ascii_hexdigit), "invalid signature");
+    let before = bytes
+        .chunks_exact(2)
+        .map(|b| u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    // At the verified selector, ecx is 6 or 7 according to the title's
+    // capability mask. Make the final cmovne take that result regardless of
+    // the separate console predicate, rather than forcing an unsupported 7.
+    let expected_tail = [0x80,0xe1,0x40,0x80,0xf9,0x01,0xb9,0x07,0,0,0,
+                         0x83,0xd9,0,0x84,0xc0,0xb8,0x06,0,0,0,0x0f,0x45,0xc1];
+    anyhow::ensure!(before[0..2] == [0x8a, 0x0d] && before[6..] == expected_tail,
+                    "signature does not describe the supported selector");
+    let mut after = before.clone();
+    after[21] = 0xc9; // test cl,cl (nonzero for either capability result).
+    Ok((rva, before, after))
+}
+
+#[cfg(test)]
+#[test]
+fn selector_patch_preserves_the_capability_branch() {
+    let (_, before, after) = parse_x_ffx_site("abc:8a0d5bf03a0780e14080f901b90700000083d90084c0b8060000000f45c1").unwrap();
+    assert_eq!(&before[20..22], &[0x84, 0xc0]);
+    assert_eq!(&after[20..22], &[0x84, 0xc9]);
+    assert_eq!(before.iter().zip(after).filter(|(a,b)| **a != *b).count(), 1);
+    assert!(parse_x_ffx_site("abc:90").is_err());
+}
+
 #[cfg(windows)]
 pub fn run(
     exe: &Path,
@@ -378,6 +410,28 @@ pub fn run(
             Err(why) => println!("resolution     not applied: {why}"),
         }
     }
+    // Local experimental Series X graphics-hook profile. Nothing is written
+    // to the game file, and unsupported revisions keep their original code.
+    if matches!(console, Console::SeriesX) {
+        if let Ok(site) = std::env::var("WINMAC_X_FFX_SITE") {
+            let result = parse_x_ffx_site(&site).and_then(|(rva, before, after)| {
+                let end = rva.checked_add(before.len() as u32).context("site range overflow")?;
+                let info = image.info();
+                let executable = info.sections.iter().any(|section| {
+                    section.characteristics & 0x2000_0000 != 0
+                        && rva >= section.rva
+                        && section.rva.checked_add(section.virtual_size).is_some_and(|limit| end <= limit)
+                });
+                anyhow::ensure!(executable && end <= info.size_of_image, "site is not inside executable title code");
+                anyhow::ensure!(winmac_loader::patch_code(image.base() as u64, rva, &before, &after), "profile signature did not match");
+                Ok(())
+            });
+            match result {
+                Ok(()) => println!("series-x ffx   route selected by the title capability mask"),
+                Err(error) => println!("series-x ffx   unchanged: {error}"),
+            }
+        }
+    }
     let resolver = HleResolver::new(if strict {
         HostPolicy::none()
     } else {
@@ -516,6 +570,8 @@ pub fn run(
     }
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
+    #[cfg(feature = "diagnostics")]
+    winmac_hle::modules::lifecycle::watch_diagnostic_quit(&cfg.data_dir);
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;

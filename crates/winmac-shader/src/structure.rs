@@ -509,9 +509,26 @@ impl Bools {
         self.same_unless(x0, y0, g0, seen) && self.same_unless(x1, y1, g1, seen)
     }
 
-    fn implies(&mut self, a: Bool, b: Bool) -> bool {
-        let nb = self.not(b);
-        self.and(a, nb) == Bool::FALSE
+    // LarpCity RC4 (#3436): compare cofactors without adding a negation or
+    // intersection to the diagram. An exhausted diagram cannot prove a guard.
+    fn implies(&self, a: Bool, b: Bool) -> bool {
+        !self.overflow && self.implies_in(a, b, &mut HashSet::new())
+    }
+
+    fn implies_in(&self, a: Bool, b: Bool, seen: &mut HashSet<(Bool, Bool)>) -> bool {
+        if a == Bool::FALSE || b == Bool::TRUE || a == b {
+            return true;
+        }
+        if a == Bool::TRUE || b == Bool::FALSE {
+            return false;
+        }
+        if !seen.insert((a, b)) {
+            return true;
+        }
+        let v = self.nodes[a.0 as usize].0.min(self.nodes[b.0 as usize].0);
+        let (a0, a1) = self.split(a, v);
+        let (b0, b1) = self.split(b, v);
+        self.implies_in(a0, b0, seen) && self.implies_in(a1, b1, seen)
     }
 
     /// `b` with every atom born at reverse-postorder index `from` or later
@@ -1827,6 +1844,26 @@ mod tests {
     fn build(words: &[u32], wave64: bool) -> Program {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         ir::build(&code, wave64, 256).unwrap()
+    }
+
+    #[test]
+    fn implication_matches_boolean_ops_without_growing_the_diagram() {
+        let (mut b, xs) = atoms(3);
+        let [x, y, z] = [xs[0], xs[1], xs[2]];
+        let xy = b.and(x, y);
+        let either = b.or(x, y);
+        let nx = b.not(x);
+        let zy = b.xor(z, y);
+        let yz = b.and(y, z);
+        let cases = [Bool::FALSE, Bool::TRUE, x, y, z, nx, xy, either, zy, yz];
+        let nodes = b.nodes.len();
+        let results: Vec<_> = cases.iter().flat_map(|&a| cases.iter().map(move |&rhs| (a, rhs)))
+            .map(|(a, rhs)| (a, rhs, b.implies(a, rhs))).collect();
+        assert_eq!(b.nodes.len(), nodes, "an implication query created BDD nodes");
+        for (a, rhs, got) in results {
+            let not_rhs = b.not(rhs);
+            assert_eq!(got, b.and(a, not_rhs) == Bool::FALSE);
+        }
     }
 
     /// `ignores`: a condition that has an atom only together with a guard

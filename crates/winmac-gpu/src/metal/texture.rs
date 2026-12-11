@@ -15,6 +15,15 @@
 //! shortcut: textures are kept for the run; a change the sampled checksum
 //! misses (untracked memory) is not uploaded.
 
+#[path = "cold_scan.rs"]
+mod cold_scan;
+#[path = "refresh_mip_plan.rs"]
+mod refresh_mip_plan;
+#[path = "remade_watch.rs"]
+mod remade_watch;
+#[path = "texture_index.rs"]
+mod texture_index;
+
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -187,6 +196,28 @@ pub(crate) struct MetalTexture {
     pool: Option<(Arc<super::poolheap::PoolHeap>, u64)>,
 }
 
+impl MetalTexture {
+    /// Only standalone, unsubstituted base attachments have allocation
+    /// provenance simple enough for the clear/load packet certifier.
+    pub(crate) fn clear_load_base(&self, handle: Handle) -> Option<super::stream::ClearLoadTexture> {
+        (handle != 0
+            && self.handle == handle
+            && self.pool.is_none()
+            && self.target
+            && self.usage & 4 != 0 // RenderTarget.
+            && !self.card
+            && self.drop == 0
+            && self.kind == kind::TWO
+            && self.depth_or_layers == 1
+            && self.samples == 1
+            && matches!(self.format, mtl::RGBA8_UNORM | mtl::BGRA8_UNORM))
+        .then_some(super::stream::ClearLoadTexture {
+            resource_id: self.resource_id,
+            extent: [u64::from(self.width), u64::from(self.height)],
+        })
+    }
+}
+
 #[derive(Default)]
 struct RefreshState {
     hashes: Vec<u64>,
@@ -229,37 +260,33 @@ static BY_MEMORY: Mutex<Option<HashMap<usize, Vec<(MemoryKey, u64)>>>> = Mutex::
 /// alive until overwritten or finished, and `Drop` defers Metal handle release
 /// via `memory::bury`.
 pub(crate) fn forget_at(memory: u64) {
-    let keys = {
-        let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-        by.as_mut().and_then(|m| m.remove(&(memory as usize)))
-    };
-    let Some(keys) = keys else {
+    let addr = memory as usize;
+    // Most title allocations have no indexed texture. Keep the fast negative
+    // probe without ever holding the index lock while waiting for TEXTURES.
+    if !BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|by| by.contains_key(&addr)) {
         return;
-    };
-    let mut kept = Vec::new();
+    }
     let mut evicted = Vec::new();
     {
         let mut map = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(m) = map.as_mut() {
-            let resetting = in_frame_reset();
-            for k in keys {
-                if let Some(t) = m.get(&k).filter(|t| t.target) {
-                    // The title let go of its last resource here while its frame reset ran: one of the
-                    // targets the reset makes again ([`evict_dead_targets`]).
-                    if resetting {
-                        t.reset_orphan.store(true, Ordering::Relaxed);
-                    }
-                    kept.push(k);
-                } else if let Some(t) = m.remove(&k) {
+        let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(by) = by.as_mut() else { return };
+        let Some(keys) = by.get_mut(&addr) else { return };
+        let resetting = in_frame_reset();
+        keys.retain(|k| {
+            let Some(m) = map.as_mut() else { return false };
+            if let Some(t) = m.get(k).filter(|t| t.target) {
+                if resetting { t.reset_orphan.store(true, Ordering::Relaxed); }
+                true
+            } else {
+                if let Some(t) = m.remove(k) {
                     t.evicted.store(true, Ordering::Release);
                     evicted.push(t);
                 }
+                false
             }
-        }
-    }
-    if !kept.is_empty() {
-        let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-        by.get_or_insert_with(HashMap::new).entry(memory as usize).or_default().extend(kept);
+        });
+        if keys.is_empty() { by.remove(&addr); }
     }
     drop(evicted);
 }
@@ -341,12 +368,7 @@ pub(crate) fn resource_released(memory: u64, width: u64, height: u32) {
 /// Marks the targets whose resource the title released at its last frame
 /// reset: from the frame before the reset's first callback (the title gives
 /// its alias pool back ahead of the callbacks) to [`RESET_FRAMES`] after it.
-fn mark_reset_orphans() {
-    let until = RESET_UNTIL.load(Ordering::Relaxed);
-    if until == 0 {
-        return;
-    }
-    let begin = until - RESET_FRAMES;
+fn mark_reset_orphans(begin: u64, until: u64) {
     let gone: std::collections::HashSet<(usize, u32, u32)> = {
         let mut released = RELEASED.lock().unwrap_or_else(|e| e.into_inner());
         let mut gone = std::collections::HashSet::new();
@@ -382,7 +404,10 @@ fn evict_dead_targets(frame: u64) {
     if !target_evict() {
         return;
     }
-    mark_reset_orphans();
+    // No texture can be a reset orphan until a reset actually begins. Do
+    // not walk the entire table on every sweep during ordinary gameplay.
+    let Some((begin, until)) = cold_scan::reset_window(RESET_UNTIL.load(Ordering::Relaxed), RESET_FRAMES) else { return };
+    mark_reset_orphans(begin, until);
     // The old ones first, without the liveness look: a frame's targets are looked up in that frame.
     let old: Vec<((MemoryKey, u64), usize, u32, u32)> = {
         let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
@@ -425,22 +450,11 @@ fn evict_dead_targets(frame: u64) {
                 evicted.push((k, t));
             }
         }
+        // No concurrent insertion between map and index updates.
+        texture_index::unlink(m, &BY_MEMORY, evicted.iter().map(|(k, t)| (t.memory, *k)));
     }
     if evicted.is_empty() {
         return;
-    }
-    {
-        let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(bm) = by.as_mut() {
-            for (k, t) in &evicted {
-                if let Some(v) = bm.get_mut(&t.memory) {
-                    v.retain(|x| x != k);
-                    if v.is_empty() {
-                        bm.remove(&t.memory);
-                    }
-                }
-            }
-        }
     }
     let bytes: u64 = evicted.iter().map(|(_, t)| t.est_bytes).sum();
     if super::governor::over() > 0 {
@@ -486,7 +500,9 @@ fn evict_stale_pool() {
     if !super::poolheap::share() {
         return;
     }
-    let mut stale = STALE.lock().unwrap_or_else(|e| e.into_inner());
+    // texture_of may acquire STALE while owning TEXTURES. Keep our removed
+    // Arcs locally until TEXTURES is unlocked; never acquire the locks in reverse.
+    let mut removed = Vec::new();
     {
         let old: Vec<(MemoryKey, u64)> = {
             let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
@@ -501,12 +517,15 @@ fn evict_stale_pool() {
                         && let Some(t) = m.remove(&k)
                     {
                         t.evicted.store(true, Ordering::Release);
-                        stale.push(t);
+                        removed.push((k, t));
                     }
                 }
+                texture_index::unlink(m, &BY_MEMORY, removed.iter().map(|(k, t)| (t.memory, *k)));
             }
         }
     }
+    let mut stale = STALE.lock().unwrap_or_else(|e| e.into_inner());
+    stale.extend(removed.into_iter().map(|(_, t)| t));
     let before = stale.len();
     // Under this lock nothing takes a new hold of one: it is in no table.
     stale.retain(|t| Arc::strong_count(t) > 1);
@@ -559,33 +578,24 @@ pub(crate) fn evict_unused(frame: u64) {
     evict_dead_targets(frame);
     evict_stale_pool();
     super::poolheap::frame(frame);
-    const UNUSED_HIGH: u64 = 256 << 20;
     const UNUSED_LOW: u64 = 64 << 20;
-    const TOTAL_HIGH: u64 = 3 << 30;
+    use cold_scan::TOTAL_HIGH;
     const MIN_AGE: u64 = 30;
-    let (live_b, unused_b, mut cands) = {
+    let report = frame.is_multiple_of(60) && std::env::var_os("WINMAC_METAL_MEMLOG").is_some();
+    let over = super::governor::over();
+    let (live_b, unused_b, cold, fixed, mut cands) = {
         let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
         let Some(m) = map.as_ref() else { return };
-        let (mut lb, mut ub) = (0u64, 0u64);
-        let mut cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
-        for (&k, t) in m {
-            if t.target {
-                continue;
-            }
-            if t.live_slots.load(Ordering::Acquire) > 0 {
-                lb += t.est_bytes;
-            } else {
-                ub += t.est_bytes;
+        cold_scan::scan(m.iter(), over, report,
+            |(_, t)| (!t.target).then(|| (t.live_slots.load(Ordering::Acquire) != 0, t.est_bytes)),
+            |(_, t)| {
                 let lu = t.last_used.load(Ordering::Relaxed);
-                if frame.saturating_sub(lu) >= MIN_AGE {
-                    cands.push((lu, k, t.memory, t.est_bytes));
-                }
-            }
-        }
-        (lb, ub, cands)
+                (frame.saturating_sub(lu) >= MIN_AGE).then_some(lu)
+            },
+            |(&k, t), lu| (lu, k, t.memory, t.est_bytes))
     };
-    if std::env::var_os("WINMAC_METAL_MEMLOG").is_some() && frame.is_multiple_of(60) {
-        tracing::info!(frame, live_mb = live_b >> 20, unused_mb = unused_b >> 20, cold = cands.len(), "metal textures: live slots / unused (evict_unused)");
+    if report {
+        tracing::info!(frame, live_mb = live_b >> 20, unused_mb = unused_b >> 20, cold, "metal textures: live slots / unused (evict_unused)");
         if view_levels() {
             tracing::info!(
                 frame,
@@ -601,9 +611,7 @@ pub(crate) fn evict_unused(frame: u64) {
             mip_census(frame);
         }
     }
-    // What the governor asks to be let go: the bytes past its target (0: at or under it, or off).
-    let over = super::governor::over();
-    let fixed = unused_b > UNUSED_HIGH || live_b + unused_b > TOTAL_HIGH;
+    let protect = super::governor::protect_targets();
     if (fixed || over > 0) && !cands.is_empty() {
         cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
         let mut rem_unused = unused_b;
@@ -621,6 +629,10 @@ pub(crate) fn evict_unused(frame: u64) {
                     }
                     let ok = m.get(&k).is_some_and(|t| {
                         !t.target
+                            // For additional pressure-only reclaim, skip entries still
+                            // held by command lists or another cache; dropping the map
+                            // reference alone cannot actually release their allocation.
+                            && (!protect || !fixed_done || Arc::strong_count(t) == 1)
                             && t.live_slots.load(Ordering::Acquire) == 0
                             && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) >= MIN_AGE
                     });
@@ -635,19 +647,7 @@ pub(crate) fn evict_unused(frame: u64) {
                         evicted.push(t);
                     }
                 }
-            }
-        }
-        if !by_remove.is_empty() {
-            let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(bm) = by.as_mut() {
-                for (mem, k) in by_remove {
-                    if let Some(v) = bm.get_mut(&mem) {
-                        v.retain(|x| *x != k);
-                        if v.is_empty() {
-                            bm.remove(&mem);
-                        }
-                    }
-                }
+                texture_index::unlink(m, &BY_MEMORY, by_remove.into_iter());
             }
         }
         if for_target[0] > 0 {
@@ -1776,6 +1776,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc, want: Option<u32>) -> Option<A
         && let Some(old) = map.remove(&key)
     {
         old.evicted.store(true, Ordering::Release);
+        texture_index::unlink(map, &BY_MEMORY, std::iter::once((old.memory, key)));
         super::poolheap::count(super::poolheap::REPLACED, 1);
         STALE.lock().unwrap_or_else(|e| e.into_inner()).push(old);
     }
@@ -1872,6 +1873,47 @@ fn of_old_pool(t: &MetalTexture) -> bool {
 
 /// Textures replaced by one with more usage (heap slots may still name them).
 static REMADE: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
+
+/// Opt-in snapshot from the governor's once-a-minute report. This observes
+/// the retirement lists only; it neither changes their contents nor accounts
+/// for their estimates as device allocations.
+pub(super) fn log_retained_textures(frame: u64) {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| remade_watch::enabled(std::env::var_os("WINMAC_METAL_REMADE_STATS").as_deref()))
+        || !tracing::enabled!(tracing::Level::INFO)
+    {
+        return;
+    }
+
+    fn census(list: &Mutex<Vec<Arc<MetalTexture>>>, placement: u64) -> remade_watch::Census {
+        let list = list.lock().unwrap_or_else(|e| e.into_inner());
+        remade_watch::observe(&list, placement, |t| (t.pool.as_ref().map(|(_, p)| *p), t.est_bytes))
+    }
+
+    let placement = super::poolheap::placements();
+    // Take and release each lock separately, and emit after releasing both.
+    let remade = census(&REMADE, placement);
+    let stale = census(&STALE, placement);
+    let placement_changed = super::poolheap::placements() != placement;
+    for (list, c) in [("REMADE", remade), ("STALE", stale)] {
+        tracing::info!(
+            frame,
+            list,
+            placement,
+            placement_changed,
+            list_entries = c.list_entries,
+            omitted_entries = c.omitted_entries,
+            non_pool_entries = c.non_pool.entries,
+            non_pool_est_bytes = c.non_pool.estimated_bytes,
+            current_pool_entries = c.current_pool.entries,
+            current_pool_est_bytes = c.current_pool.estimated_bytes,
+            old_pool_entries = c.old_pool.entries,
+            old_pool_est_bytes = c.old_pool.estimated_bytes,
+            estimate_saturated = c.non_pool.saturated || c.current_pool.saturated || c.old_pool.saturated,
+            "metal retained textures (summed texture estimates; alias overlap not removed; not device allocation)"
+        );
+    }
+}
 
 /// `MTLTextureUsage` for a resource: shader read and pixel-format views,
 /// render target for render targets and depth, shader write for unordered
@@ -3478,9 +3520,9 @@ impl MetalTexture {
             ((p * page).max(memory) - memory, ((p + 1) * page).min(memory + len) - memory)
         };
         let mut tiled_vec = TILED.with(|buf| buf.take());
-        let ensure_tiled = |v: &mut Vec<u8>| {
-            if v.len() < len {
-                v.resize(len, 0);
+        let ensure_tiled = |v: &mut Vec<u8>, bytes| {
+            if v.len() < bytes {
+                v.resize(bytes, 0);
             }
         };
         type Band = Option<(std::ops::Range<u32>, std::ops::Range<usize>)>;
@@ -3532,7 +3574,7 @@ impl MetalTexture {
                 dirty_pis.sort_unstable();
                 dirty_pis.dedup();
                 if !dirty_pis.is_empty() {
-                    ensure_tiled(&mut tiled_vec);
+                    ensure_tiled(&mut tiled_vec, len);
                     let tiled = &mut tiled_vec[..len];
                     let fast = VERIFY_FAST.load(Ordering::Relaxed);
                     let mut zero_hits = 0u64;
@@ -3600,9 +3642,14 @@ impl MetalTexture {
                     continue;
                 }
                 let (a, b) = span(sub);
-                let unmapped_all = all_pages_unmapped(&st.unmapped, memory + a, memory + b);
-                if !tried || st.hashes[sub] == 0 {
-                    if unmapped_all {
+                use refresh_mip_plan::Work;
+                match refresh_mip_plan::tracked_work(
+                    tried,
+                    st.hashes[sub],
+                    || overlaps(&real_changed, a, b),
+                    || all_pages_unmapped(&st.unmapped, memory + a, memory + b),
+                ) {
+                    Work::FirstZero => {
                         st.hashes[sub] = 1;
                         let p0 = (memory + a) / page;
                         let p1 = (memory + b).div_ceil(page);
@@ -3616,15 +3663,13 @@ impl MetalTexture {
                         }
                         continue;
                     }
-                    first_upload_subs.push(sub);
-                    plan.push((sub, None));
-                    continue;
-                }
-                if real_changed.is_empty() || !overlaps(&real_changed, a, b) {
-                    continue;
-                }
-                if st.hashes[sub] == 1 && unmapped_all {
-                    continue;
+                    Work::FirstUpload => {
+                        first_upload_subs.push(sub);
+                        plan.push((sub, None));
+                        continue;
+                    }
+                    Work::Unchanged => continue,
+                    Work::Update => {}
                 }
                 let depth = layout.subresource_depth(mip);
                 let info = &layout.mips[mip as usize];
@@ -3682,9 +3727,28 @@ impl MetalTexture {
             });
             return;
         }
-        ensure_tiled(&mut tiled_vec);
+        // A first tracked upload of only coarse mips already reads just the
+        // plan's spans. Do not grow the worker's host scratch to unneeded
+        // fine levels. Nothing changes in the tracker, subresource plan,
+        // page-hash domain, Metal allocation, or any later dirty upload.
+        let scratch_len = if is_tracked && !tried && track_levels() && !self.card && !self.target
+            && self.kind == kind::TWO && self.samples == 1 && slices == 1
+            && layout.desc.dimension == winmac_formats::texture::Dimension::Tex2d
+            && self.usage & 6 == 0 && self.drop == 0 && mips != 0 && self.spans.len() == sub_count
         {
-            let tiled = &mut tiled_vec[..len];
+            refresh_mip_plan::first_upload_scratch_bytes(len, plan.iter().map(|&(sub, ref band)| {
+                if band.is_some() || sub >= sub_count {
+                    return None;
+                }
+                let (from, end) = span(sub);
+                Some((from, end, layout.bytes_from((sub as u32) % mips) as usize))
+            }))
+        } else {
+            len
+        };
+        ensure_tiled(&mut tiled_vec, scratch_len);
+        {
+            let tiled = &mut tiled_vec[..scratch_len];
             // Read only the tiled bytes actually needed by the plan.
             let mut read_spans: Vec<(usize, usize)> = Vec::new();
             for &(sub, ref band) in &plan {
@@ -3922,6 +3986,58 @@ mod tests {
         // More than one slice: each holds its whole chain, so all of it.
         let array = Layout::new(&Desc { depth: 2, ..desc }).expect("a layout");
         assert_eq!(tracked_bytes(&array, true, 3, 0, 9), array.size as usize);
+    }
+
+    #[test]
+    fn coarse_first_upload_scratch_has_identical_addressed_bytes_to_a_whole_chain() {
+        use winmac_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        let mut reduced = 0;
+        for swizzle in [Swizzle::LINEAR, Swizzle::SW_4KB_S, Swizzle::SW_64KB_S, Swizzle::SW_64KB_D] {
+            for (width, height, element_bytes, block) in [(1024, 1024, 8, 4), (777, 353, 4, 1), (256, 513, 16, 4)] {
+                let desc = Desc { dimension: Dimension::Tex2d, width, height, depth: 1, mips: 8,
+                    element_bytes, block, samples: 1, swizzle };
+                let layout = Layout::new(&desc).unwrap();
+                let whole_len = layout.size as usize;
+                let spans = subresource_spans(&layout, 1, desc.mips);
+                assert_eq!(spans.len(), desc.mips as usize);
+                for first in [0, 1, 3, 7] {
+                    let plan = (first..desc.mips).map(|mip| {
+                        let (from, end) = spans[mip as usize];
+                        Some((from, end, layout.bytes_from(mip) as usize))
+                    });
+                    let scratch_len = refresh_mip_plan::first_upload_scratch_bytes(whole_len, plan.clone());
+                    assert!(scratch_len <= whole_len);
+                    reduced += usize::from(scratch_len < whole_len);
+                    let full: Vec<u8> = (0..whole_len).map(|i| ((i.wrapping_mul(11) ^ (i >> 9)) % 251) as u8).collect();
+                    // Leave unused tiled padding zero, like a new worker. Read
+                    // precisely the old full spans into two differently sized buffers.
+                    let mut large = vec![0; whole_len];
+                    let mut small = vec![0; scratch_len];
+                    for (from, end, min_detile) in plan.flatten() {
+                        assert!(end <= scratch_len && min_detile <= scratch_len);
+                        large[from..end].copy_from_slice(&full[from..end]);
+                        small[from..end].copy_from_slice(&full[from..end]);
+                    }
+                    for mip in first..desc.mips {
+                        let (from, end) = spans[mip as usize];
+                        assert_eq!(hash_bytes(&large[from..end]), hash_bytes(&small[from..end]));
+                        let m = &layout.mips[mip as usize];
+                        let pitch = m.width as usize * element_bytes as usize;
+                        let image = pitch * m.height as usize;
+                        let mut a = vec![0u8; image];
+                        let mut b = vec![0u8; image];
+                        layout.detile(&large, mip, 0, &mut a, pitch, image).unwrap();
+                        layout.detile(&small, mip, 0, &mut b, pitch, image).unwrap();
+                        assert_eq!(a, b);
+                        let band = (m.height / 2)..m.height;
+                        let mut rows = vec![0; band.len() * pitch];
+                        layout.detile_rows_band(&small, mip, 0, &mut rows, pitch, band.clone()).unwrap();
+                        assert_eq!(rows, a[band.start as usize * pitch..]);
+                    }
+                }
+            }
+        }
+        assert!(reduced >= 8);
     }
 
     /// A texture leaves out the levels before its view's first, at most three,
