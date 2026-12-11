@@ -7418,6 +7418,11 @@ impl<'a> Lower<'a> {
                 // half and the scaled high half are exact in f32, so the
                 // sum rounds just once, whether the host fuses FMad or not.
                 let a = s(self, 0)?;
+                if self.s.clean & super::shader::EXACT_U24_FLOAT != 0 && self.s.m.fits_unsigned_24(a) {
+                    let r = self.s.m.cast(c, Cast::SiToFp, a, self.s.t.f32);
+                    self.note_from_int(r);
+                    return float(self, r);
+                }
                 let (shift, mask) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
                 let hi = self.s.m.bin(c, Bin::LShr, a, shift);
                 let lo = self.s.m.bin(c, Bin::And, a, mask);

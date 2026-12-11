@@ -241,6 +241,43 @@ pub(crate) struct Module {
 }
 
 impl Module {
+    /// Bounds a small, deliberately local set of i32 expressions before a
+    /// cast. Unknown values keep the full-width translation.
+    pub(crate) fn fits_unsigned_24(&self, v: V) -> bool {
+        let small = |n| (0..=0x00ff_ffff).contains(&n);
+        if !matches!(self.types[self.type_of(v).0 as usize], TypeDef::Int(32)) {
+            return false;
+        }
+        if let Some(n) = self.int_value(v) { return small(n); }
+        let V::Inst(i) = v else { return false };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::And, a, b) => {
+                if self.int_value(a).is_some_and(small) || self.int_value(b).is_some_and(small) {
+                    return true;
+                }
+                // The lowering of a packed field first shifts the unknown
+                // data by a fixed count, then ANDs with a generated mask.
+                self.shifted_to_unsigned_24(a) || self.shifted_to_unsigned_24(b)
+            }
+            Op::Bin(Bin::LShr, _, _) => self.shifted_to_unsigned_24(v),
+            _ => false,
+        }
+    }
+
+    fn shifted_to_unsigned_24(&self, v: V) -> bool {
+        let V::Inst(i) = v else { return false };
+        let inst = &self.insts[i as usize];
+        if !matches!(self.types[inst.ty.0 as usize], TypeDef::Int(32)) { return false; }
+        let Op::Bin(Bin::LShr, _, shift) = inst.op else { return false };
+        let mut fixed = self.int_value(shift);
+        if fixed.is_none() && let V::Inst(j) = shift
+            && let Op::Bin(Bin::And, a, b) = self.insts[j as usize].op
+        {
+            fixed = self.int_value(a).zip(self.int_value(b)).map(|(a, b)| a & b);
+        }
+        fixed.is_some_and(|n| (8..=31).contains(&n))
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);
@@ -2586,4 +2623,32 @@ mod tests {
             );
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn unsigned_24_cast_proof_only_accepts_bounded_i32_values() {
+    let mut m = Module::default();
+    let t = m.int(32);
+    let block = m.new_block();
+    let a = m.undef(t);
+    let small_mask = m.i32(4095);
+    let big_mask = m.i32(0x01ff_ffff);
+    let n = m.i32(12);
+    let n7 = m.i32(7);
+    let mask31 = m.i32(31);
+    let fixed = m.bin(block, Bin::And, n, mask31);
+    let shift = m.bin(block, Bin::LShr, a, fixed);
+    let small = m.bin(block, Bin::And, small_mask, a);
+    let packed = m.bin(block, Bin::And, shift, a);
+    let big = m.bin(block, Bin::And, big_mask, a);
+    let seven = m.bin(block, Bin::LShr, a, n7);
+    let signed = m.bin(block, Bin::AShr, a, fixed);
+    assert!(m.fits_unsigned_24(small));
+    assert!(m.fits_unsigned_24(shift));
+    assert!(m.fits_unsigned_24(packed));
+    assert!(!m.fits_unsigned_24(a));
+    assert!(!m.fits_unsigned_24(big));
+    assert!(!m.fits_unsigned_24(seven));
+    assert!(!m.fits_unsigned_24(signed));
 }

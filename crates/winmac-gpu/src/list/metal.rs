@@ -2313,6 +2313,10 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 }
 
 extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barrier) -> u32 {
+    barrier_with_scope_probe(this, count, barriers, 0)
+}
+
+fn barrier_with_scope_probe(this: This, count: u32, barriers: *const super::Barrier, probe_scope: u8) -> u32 {
     let mut syncs: Vec<(Arc<MetalTexture>, bool)> = Vec::new();
     let mut touched: Vec<This> = Vec::new();
     let mut global_barrier = count == 0 || barriers.is_null();
@@ -2404,6 +2408,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
         syncs,
         false,
         false,
+        probe_scope,
     );
     0
 }
@@ -2419,6 +2424,7 @@ fn barrier_apply(
     syncs: Vec<(Arc<MetalTexture>, bool)>,
     ends_pass: bool,
     clears_wait: bool,
+    probe_scope: u8,
 ) {
     with_state(this, |r| {
         if let Some(why) = global {
@@ -2453,7 +2459,7 @@ fn barrier_apply(
             }
         }
         if need_barrier {
-            r.current.stream.barrier();
+            r.current.stream.barrier_with_scope_probe(probe_scope);
         }
         for (t, to_depth) in syncs {
             let side = if to_depth { crate::metal::texture::DEPTH } else { crate::metal::texture::TWIN };
@@ -2545,7 +2551,10 @@ unsafe fn group_textures(groups: &[BarrierGroup]) -> Result<(Vec<This>, [u64; 2]
 
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     GROUP_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    if !barrier_groups_read() || count == 0 || count > GROUPS_READ || groups.is_null() {
+    static SCOPE_PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let probe = *SCOPE_PROBE.get_or_init(|| std::env::var("WINMAC_COMPUTE_BARRIER_SCOPE_PROBE").as_deref() == Ok("1"));
+    let read_groups = barrier_groups_read();
+    if (!read_groups && !probe) || count == 0 || count > GROUPS_READ || groups.is_null() {
         barrier(this, 0, std::ptr::null());
         return;
     }
@@ -2556,8 +2565,21 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             count as usize,
         ))
     };
+    // Source classification only. It is not evidence that the named resources
+    // are disjoint or that the native scope can be narrowed.
+    let scope = if probe {
+        read.as_ref().map_or(0, |(_, [textures, buffers])| {
+            u8::from(*buffers != 0) | (u8::from(*textures != 0) << 1)
+        })
+    } else {
+        0
+    };
+    if !read_groups {
+        barrier_with_scope_probe(this, 0, std::ptr::null(), scope);
+        return;
+    }
     match read {
-        Err(why) => barrier_apply(this, Some(why), true, &[], Vec::new(), false, false),
+        Err(why) => barrier_apply(this, Some(why), true, &[], Vec::new(), false, false, 0),
         Ok((textures, records)) => {
             GROUP_COUNTS[1].fetch_add(1, Ordering::Relaxed);
             GROUP_COUNTS[2].fetch_add(records[0], Ordering::Relaxed);
@@ -2567,7 +2589,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             // is open while one waits (a clear ends it): whatever reads the target runs the clear first, a
             // pass that opens, a dispatch, a copy, the segment's end. A barrier reads nothing, so a clear of
             // a texture it names goes on waiting.
-            barrier_apply(this, None, true, &textures, Vec::new(), true, true);
+            barrier_apply(this, None, true, &textures, Vec::new(), true, true, scope);
         }
     }
 }
@@ -2856,7 +2878,38 @@ impl Recording {
                 self.arg_fixes = arg_fixes;
                 return true;
             }
+            // Diagnostic only: report depth/stencil textures found by the same
+            // descriptor resolution that drives the ordinary synchronization.
+            static DEPTH_PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            static DEPTH_PROBE_SAMPLES: AtomicU64 = AtomicU64::new(0);
+            let mut depth_probe = None;
+            if *DEPTH_PROBE.get_or_init(|| std::env::var("WINMAC_SHADOW_FENCE_PROBE").as_deref() == Ok("1"))
+                && p.stages.first().is_some_and(|(shader, _)| shader.hash == "2dc364df5d3278b8")
+            {
+                let sample = DEPTH_PROBE_SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
+                if sample <= 8 || sample % 120 == 0 {
+                    depth_probe = Some((sample, self.current.stream.words().len()));
+                    tracing::info!(sample, pipeline = p.handle, depth_views = self.pending_twin_uses.len(), "depth_fence_bindings");
+                    for (texture, unordered) in &self.pending_twin_uses {
+                        tracing::info!(sample, texture = texture.handle, width = texture.width, height = texture.height,
+                            unordered, "depth_fence_texture");
+                    }
+                }
+            }
             self.apply_pending_twin_uses();
+            if let Some((sample, before)) = depth_probe {
+                let tail = &self.current.stream.words()[before..];
+                let mut offset = 0;
+                let mut copies = 0;
+                while offset < tail.len() {
+                    let header = tail[offset];
+                    let len = ((header >> 16) & 0xffff) as usize;
+                    if len == 0 || len > tail.len() - offset { break; }
+                    copies += u32::from(header & 0xffff == crate::metal::stream::Kind::SyncDepth as u64);
+                    offset += len;
+                }
+                tracing::info!(sample, copies, "depth_fence_copies_emitted_by_binding");
+            }
             if let Some(wait) = drain_before(self.pipeline as This) {
                 self.current.stream.drain(wait);
             }

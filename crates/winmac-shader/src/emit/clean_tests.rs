@@ -116,3 +116,18 @@ fn the_clean_up_option_reaches_the_translation() {
         (None, None)
     );
 }
+
+#[test]
+fn static_sampler_reuse_is_block_local() {
+    let _scope = CleanScope::new(32);
+    let mut shader = Shader::new(false);
+    let first = shader.sampler_handle(shader.entry, 0);
+    assert_eq!(first, shader.sampler_handle(shader.entry, 0));
+    assert_ne!(first, shader.sampler_handle(shader.entry, 1));
+    shader.cmp_samplers |= 1;
+    let cmp = shader.sampler_handle(shader.entry, 0);
+    assert_ne!(first, cmp);
+    assert_eq!(cmp, shader.sampler_handle(shader.entry, 0));
+    let other = shader.m.new_block();
+    assert_ne!(cmp, shader.sampler_handle(other, 0));
+}

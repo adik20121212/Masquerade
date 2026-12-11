@@ -1064,7 +1064,11 @@ pub mod clean {
     /// Within a block, a read of a place read before gives that read's
     /// value while nothing is stored between.
     pub const LOADS: u32 = super::bitcode::opt::LOADS;
-    /// Every pass.
+    /// Lowering experiment: reuse the same immediate sampler within a block.
+    pub const STATIC_SAMPLER_REUSE: u32 = super::shader::STATIC_SAMPLER_REUSE;
+    /// Lowering experiment: one signed conversion for proven unsigned 24-bit values.
+    pub const EXACT_U24_FLOAT: u32 = super::shader::EXACT_U24_FLOAT;
+    /// All general module passes (not the per-shader experiments).
     pub const ALL: u32 = super::bitcode::opt::ALL;
 }
 

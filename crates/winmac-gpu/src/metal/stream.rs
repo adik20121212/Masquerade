@@ -414,8 +414,17 @@ impl Stream {
     }
 
     pub(crate) fn barrier(&mut self) {
-        if !self.last_barrier {
+        self.barrier_with_scope_probe(0);
+    }
+
+    /// High header bits are diagnostic only: none of them affect barrier execution.
+    /// Adjacent commands already coalesce; attribution then becomes unknown.
+    pub(crate) fn barrier_with_scope_probe(&mut self, scope: u8) {
+        if self.last_barrier {
+            self.words[self.last_op - 1] &= u64::from(u32::MAX);
+        } else {
             self.push(Kind::Barrier, &[]);
+            self.words[self.last_op - 1] |= u64::from(scope) << 32;
         }
     }
 
@@ -1040,5 +1049,31 @@ mod tests {
         assert_eq!(w[49], 32 | 10 << 16);
         assert_eq!(&w[50..59], &[1, 7, 48, 60, 256, 100, 8, 0, 77]);
         assert_eq!(s.fixups[1].fix, Fix::Place { handle: 51, offset: 52 }, "the pass's source");
+    }
+}
+
+#[cfg(test)]
+mod barrier_scope_tests {
+    use super::Stream;
+
+    #[test]
+    fn scope_probe_preserves_command_size_and_drops_ambiguous_tags() {
+        let mut s = Stream::default();
+        s.barrier_with_scope_probe(1);
+        assert_eq!(s.words(), &[Stream::BARRIER_WORD | (1 << 32)]);
+        assert_eq!(s.commands(), 1);
+        s.barrier();
+        assert_eq!(s.words(), &[Stream::BARRIER_WORD]);
+        assert_eq!(s.commands(), 1);
+
+        let mut s = Stream::default();
+        s.barrier();
+        s.barrier_with_scope_probe(2);
+        assert_eq!(s.words(), &[Stream::BARRIER_WORD]);
+
+        let mut s = Stream::default();
+        s.barrier_with_scope_probe(1);
+        s.barrier_with_scope_probe(2);
+        assert_eq!(s.words(), &[Stream::BARRIER_WORD]);
     }
 }

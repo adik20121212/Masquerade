@@ -97,16 +97,36 @@ int main(void) { @autoreleasepool {
     CHECK(fg_pace_seconds(0.060,0)==0.014 && fg_pace_seconds(0.060,1)==0.030);
     CHECK(fg_pace_seconds(0.125,1)==0.030);
     puts("PASS unchanged default pacing and balanced interval/cap; display sync not overridden");
+    for (unsigned fps=15;fps<=60;++fps) {
+        double credit=0; unsigned inserts=0;
+        for (unsigned i=0;i<fps;++i) inserts+=adaptive_count(1.0/fps,0,&credit);
+        CHECK(inserts+fps==60);
+    }
+    double credit=0.9;
+    CHECK(adaptive_count(0.043,1,&credit)==0 && credit==0);
+    CHECK(adaptive_count(0.2,0,&credit)==0);
+    puts("PASS Adaptive 60 cadence at 15–60 base FPS and history-reset fallback");
+    double first, deadline;
+    CHECK(adaptive_schedule(2, 10.0, 10.044, &first, &deadline)==2);
+    CHECK(first > 10.044 && first+2.0*adaptive_step <= deadline + 1e-9);
+    CHECK(adaptive_schedule(1, 20.0, 20.010, &first, &deadline)==1);
+    CHECK(fabs(first-(20.0+adaptive_step))<1e-9);
+    CHECK(adaptive_schedule(3, 30.0, 30.060, &first, &deadline)==2);
+    CHECK(first > 30.060 && first+2.0*adaptive_step <= deadline + 1e-9);
+    puts("PASS expired slots rebase and extra real-frame hold stays bounded");
+
+
     device=MTLCreateSystemDefaultDevice(); CHECK(device);
     unsetenv("WINMAC_ASYNC_PRESENT"); CHECK(!async_fg_requested());
     setenv("WINMAC_ASYNC_PRESENT","0",1); CHECK(!async_fg_requested());
     setenv("WINMAC_ASYNC_PRESENT","1",1); CHECK(async_fg_requested());
     queue=[device newCommandQueue]; CHECK(queue && make_present_pipeline() && ap_copy_pipe);
+    if (adaptive_fg_on()) CHECK(adaptive_fg_pipe);
     CAMetalLayer *l=(CAMetalLayer *)[FakeLayer new]; probe_size=CGSizeMake(64,8); CHECK(ap_prepare(l));
     DisplayQueue *proxy=[DisplayQueue new]; proxy.real=ap_display; ap_display=(id<MTLCommandQueue>)proxy;
     reset_probes();
     release_surface=dispatch_semaphore_create(0); entered=dispatch_semaphore_create(0);
-    ap_enqueue(l,paint(ap_gen,11),paint(ap_real,39),0.011);
+    ap_enqueue(l,paint(ap_gen,11),paint(ap_real,39),0.011,0,0,nil);
     CHECK(!dispatch_semaphore_wait(entered,dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC)));
     CHECK(dispatch_group_wait(ap_inflight,DISPATCH_TIME_NOW)); // blocked compositor, pair still owned
     id<MTLCommandBuffer> more=[queue commandBuffer]; [more commit]; [more waitUntilCompleted];
@@ -118,20 +138,34 @@ int main(void) { @autoreleasepool {
     CHECK(!dispatch_semaphore_wait(drained,dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC)));
     CHECK(acquired==2 && displayed==2 && holds[0]==0 && holds[1]==0.011 && !atomic_load(&ap_misses));
     check_image(0,11); check_image(1,39); CHECK(ap_backpressure>0);
+    CHECK(ap_intersect((struct ap_span){4, 16}, 9, 20) == 7);
+    CHECK(ap_intersect((struct ap_span){4, 8}, 9, 20) == 0);
+    CHECK(ap_intersect((struct ap_span){0, 0}, 9, 20) == 0);
+    CHECK(ap_valid_queue_interval(100.0, 100.014));
+    CHECK(!ap_valid_queue_interval(0.0, 100.014));
+    CHECK(!ap_valid_queue_interval(100.0, 99.0));
+    CHECK(!ap_valid_queue_interval(100.0, 161.0));
+    if (ap_probe()) {
+        u64 sum=0; for (unsigned i=0;i<AP_PHASES;++i) sum+=ap_overlap[i];
+        CHECK(ap_overlap[AP_DRAWABLE_GEN] >= 10000000);
+        CHECK(sum <= ap_backpressure);
+        puts("PASS blocked caller wait is attributed to the drawable interval without double counting");
+    }
+
     puts("PASS producer progresses during blocked drawable; one-pair bound; generated then paced real; exact BGRA");
     for (unsigned mask=1;mask<=3;mask++) {
         reset_probes(); failmask=mask;
-        ap_enqueue(l,paint(ap_gen,50),paint(ap_real,61),0.01); ap_drain();
+        ap_enqueue(l,paint(ap_gen,50),paint(ap_real,61),0.01,0,0,nil); ap_drain();
         CHECK(acquired==2 && displayed==(mask==3?0:1));
         CHECK(atomic_load(&ap_misses)==(mask==3?2:1));
         if (displayed) { CHECK(holds[0]==0); check_image(0,mask==1?61:50); }
     }
     puts("PASS missing generated, real, or both surfaces; fallback pacing; releases slot");
     reset_probes(); probe_size=CGSizeMake(96,17);
-    ap_enqueue(l,paint(ap_gen,17),paint(ap_real,18),0.01); ap_drain();
+    ap_enqueue(l,paint(ap_gen,17),paint(ap_real,18),0.01,0,0,nil); ap_drain();
     CHECK(acquired==2 && displayed==0 && atomic_load(&ap_misses)==2);
     reset_probes(); CHECK(ap_prepare(l)); CHECK(ap_real.width==96 && ap_gen.height==17);
-    ap_enqueue(l,nil,paint(ap_real,43),0); ap_finish();
+    ap_enqueue(l,nil,paint(ap_real,43),0,0,0,nil); ap_finish();
     CHECK(acquired==1 && displayed==1 && holds[0]==0 && !atomic_load(&ap_misses)); check_image(0,43);
     puts("PASS resize drops stale size; rebuilt size, real-only fallback, shutdown drain and default rollback");
     return 0;

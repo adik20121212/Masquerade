@@ -17,9 +17,12 @@ thread_local! {
 /// passes before it are back (mac).
 pub(crate) struct CleanScope(u32);
 
+pub(crate) const STATIC_SAMPLER_REUSE: u32 = 32;
+pub(crate) const EXACT_U24_FLOAT: u32 = 128;
+
 impl CleanScope {
     pub(crate) fn new(passes: u32) -> Self {
-        CleanScope(CLEAN.with(|c| c.replace(passes & opt::MODULE)))
+        CleanScope(CLEAN.with(|c| c.replace(passes & (opt::MODULE | STATIC_SAMPLER_REUSE | EXACT_U24_FLOAT))))
     }
 }
 
@@ -229,6 +232,7 @@ pub(crate) struct Shader {
     pub samplers: u32,
     /// Bit n: immediate sampler n is a comparison sampler.
     pub cmp_samplers: u64,
+    static_sampler_handles: std::collections::HashMap<(usize, u32, bool), V>,
     /// Immediate samplers uniform control flow chooses between: handles
     /// `a` and `b` and when `a` is taken. An operation on `a` runs on both,
     /// and the result is chosen.
@@ -320,6 +324,7 @@ impl Shader {
             user_data: 0,
             samplers: 0,
             cmp_samplers: 0,
+            static_sampler_handles: Default::default(),
             sampler_choices: Vec::new(),
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
@@ -630,6 +635,12 @@ impl Shader {
     /// The handle of immediate sampler `n` (a comparison sampler when its
     /// bit in `cmp_samplers` is set).
     pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
+        let comparison = self.cmp_samplers >> n & 1 != 0;
+        let key = (block, n, comparison);
+        let reuse = self.clean & STATIC_SAMPLER_REUSE != 0;
+        if reuse && let Some(&handle) = self.static_sampler_handles.get(&key) {
+            return handle;
+        }
         let bind = [
             self.m.i32(n),
             self.m.i32(n),
@@ -646,12 +657,12 @@ impl Shader {
             217,
             &[bind, i, f],
         );
-        let cmp = if self.cmp_samplers >> n & 1 != 0 {
-            0x8000
-        } else {
-            0
-        };
-        self.annotate(block, h, 14 | cmp, 0)
+        let cmp = if comparison { 0x8000 } else { 0 };
+        let handle = self.annotate(block, h, 14 | cmp, 0);
+        if reuse {
+            self.static_sampler_handles.insert(key, handle);
+        }
+        handle
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
@@ -719,7 +730,7 @@ impl Shader {
         // code; `uses` below then sees
         // what they left. Exact: the module computes the same values and
         // has the same effects for every input. Off by default.
-        let passes = self.clean;
+        let passes = self.clean & opt::MODULE;
         #[cfg(test)]
         let check = (passes != 0 && (opt::check::armed() || clean_in_tests() != 0))
             .then(|| opt::check::before(&self.m));

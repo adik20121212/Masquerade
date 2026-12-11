@@ -773,6 +773,23 @@ pub(crate) fn host_shader_with(
     options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
     // The depth pyramid build's taps as minimum gathers (`WINMAC_CONSERVATIVE_HIZ`).
     options.min_gather_samples = conservative_hiz(container);
+    // Independent per-shader experiments; the existing shader_clean cache
+    // key distinguishes both switches and all combinations.
+    static HOT_REWRITE: OnceLock<(bool, bool)> = OnceLock::new();
+    let &(sampler_reuse, exact_u24) = HOT_REWRITE.get_or_init(|| (
+        crate::switch::on("WINMAC_STATIC_SAMPLER_REUSE"),
+        crate::switch::on("WINMAC_EXACT_U24_FLOAT"),
+    ));
+    if sampler_reuse || exact_u24 {
+        let key = blake3::hash(container).to_hex();
+        let id = &key[..16];
+        if sampler_reuse && matches!(id, "4e65e4280be47b4b" | "34fb51b8a0312e82") {
+            options.shader_clean |= winmac_shader::emit::clean::STATIC_SAMPLER_REUSE;
+        }
+        if exact_u24 && id == "34fb51b8a0312e82" {
+            options.shader_clean |= winmac_shader::emit::clean::EXACT_U24_FLOAT;
+        }
+    }
     if options.min_gather_samples {
         tracing::info!("depth pyramid build: taps read as minimum gathers");
     }
